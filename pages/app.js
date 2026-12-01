@@ -58,7 +58,7 @@
   /* ───────────── API ───────────── */
   // Endereço do servidor. No seu computador (localhost) fica vazio e usa o mesmo endereço da página.
   // Em produção, troque pelo endereço do seu serviço no Render, sem barra no final.
-  const API_BASE = ['localhost', '127.0.0.1'].includes(location.hostname) ? '' : 'https://SEU-SERVICO.onrender.com';
+  const API_BASE = ['localhost', '127.0.0.1'].includes(location.hostname) ? '' : 'https://controle-de-despesas-lp4k.onrender.com';
 
   // O token de acesso é pedido uma vez e fica guardado só neste navegador.
   const Token = {
