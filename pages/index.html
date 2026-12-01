@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Faturas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+
+    <main class="lista">
+      <header class="topo">
+        <h1 class="sr">Faturas por período</h1>
+
+        <div class="periodo" role="group" aria-label="Seletor de período">
+          <button class="ib" id="ant" type="button" aria-label="Período anterior"></button>
+          <button class="rotulo-periodo" id="btnPeriodo" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span id="txtPeriodo">…</span>
+            <span class="selo" id="selo" hidden>Previsão</span>
+            <span class="seta" id="seta"></span>
+          </button>
+          <button class="ib" id="prox" type="button" aria-label="Próximo período"></button>
+          <button class="atual" id="btnAtual" type="button" hidden>Ir para o atual</button>
+        </div>
+
+        <button class="ib" id="btnAtualizar" type="button" aria-label="Atualizar a partir da planilha" title="Atualizar a partir da planilha"></button>
+      </header>
+
+      <p class="aviso" id="aviso" hidden></p>
+      <div id="lancamentos" role="list"><p class="vazio">Carregando…</p></div>
+    </main>
+
+    <aside class="resumo" aria-label="Resumo do período">
+      <section class="kpis" id="kpis" aria-label="Indicadores"></section>
+      <section class="bloco" aria-labelledby="t-pizza">
+        <h2 class="tit" id="t-pizza">Valor por rótulo</h2>
+        <div id="pizza"></div>
+      </section>
+      <section class="bloco" aria-labelledby="t-barras">
+        <h2 class="tit" id="t-barras">Total por período</h2>
+        <div id="barras"></div>
+      </section>
+    </aside>
+
+  </div>
+
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
