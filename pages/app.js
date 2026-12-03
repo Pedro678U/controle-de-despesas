@@ -255,6 +255,22 @@
     return [...m.values()];
   }
 
+  // Cores fixas das instituições (chave = nome sem acento e em minúsculas)
+  const CORES_INST = { bradesco: '#d21161', itau: '#ff6200', nubank: '#820ad1' };
+  const corInst = (key) => (key == null ? SEM_ROTULO : CORES_INST[key] || corDe(`inst:${key}`));
+
+  // Soma por instituição (lançamentos sem instituição ficam juntos)
+  function somarPorInstituicao(lancs) {
+    const m = new Map();
+    for (const l of lancs) {
+      const k = l.chaveInst || null;
+      let e = m.get(k);
+      if (!e) { e = { key: k, texto: (l.instituicao || '').trim() || 'Sem instituição', valor: 0, qtd: 0 }; m.set(k, e); }
+      e.valor += l.valor; e.qtd++;
+    }
+    return [...m.values()];
+  }
+
   /* ───────────── Renderização ───────────── */
   function renderTudo() {
     document.body.classList.remove('sem-dados');
@@ -262,6 +278,7 @@
     renderLista();
     renderKpis();
     renderPizza();
+    renderRotulos();
     renderBarras();
   }
 
@@ -336,7 +353,7 @@
       <div class="kpi"><div class="num">${qtd}</div><div class="leg">${qtd === 1 ? 'lançamento' : 'lançamentos'}</div></div>`;
   }
 
-  /* ── Pizza ── */
+  /* ── Pizza (total por instituição) ── */
   function arco(cx, cy, r, a0, a1) {
     const p = (a) => [cx + r * Math.sin(a), cy - r * Math.cos(a)];
     const [x0, y0] = p(a0), [x1, y1] = p(a1);
@@ -346,7 +363,7 @@
 
   function renderPizza() {
     const el = $('#pizza');
-    const dados = somarPorRotulo(state.lancs).filter((d) => d.valor > 0)
+    const dados = somarPorInstituicao(state.lancs).filter((d) => d.valor > 0)
       .sort((a, b) => (a.key == null) - (b.key == null) || b.valor - a.valor);
     const total = dados.reduce((s, d) => s + d.valor, 0);
     if (!total) { el.innerHTML = '<p class="vazio-graf">Sem valores neste período.</p>'; return; }
@@ -356,7 +373,7 @@
       const frac = d.valor / total;
       const a0 = ang; ang += frac * Math.PI * 2;
       const k = esc(d.key ?? '_');
-      const attrs = `data-k="${k}" data-tip="${tipHTML(d.texto, d.valor, frac)}" fill="${corDe(d.key)}" stroke="#fff" stroke-width="2"`;
+      const attrs = `data-k="${k}" data-tip="${tipHTML(d.texto, d.valor, frac)}" fill="${corInst(d.key)}" stroke="#fff" stroke-width="2"`;
       return frac > 0.9999
         ? `<circle cx="80" cy="80" r="78" ${attrs}/>`
         : `<path d="${arco(80, 80, 78, a0, ang)}" ${attrs} stroke-linejoin="round"/>`;
@@ -364,16 +381,32 @@
 
     const legenda = dados.map((d) => `
       <div class="leg-i" data-k="${esc(d.key ?? '_')}">
-        <span class="ponto" style="background:${corDe(d.key)}"></span>
+        <span class="ponto" style="background:${corInst(d.key)}"></span>
         <span class="rot" title="${esc(d.texto)}">${esc(d.texto)}</span>
         <span class="v">${moedaTxt(d.valor)}</span>
         <span class="p">${pct(d.valor / total)}</span>
       </div>`).join('');
 
     el.innerHTML = `<div class="pizza-wrap">
-      <svg viewBox="0 0 160 160" role="img" aria-label="Valor por rótulo, total de ${moedaTxt(total)}">${fatias}</svg>
+      <svg viewBox="0 0 160 160" role="img" aria-label="Valor por instituição, total de ${moedaTxt(total)}">${fatias}</svg>
       <div class="legenda">${legenda}</div>
     </div>`;
+  }
+
+  /* ── Barras horizontais (total por rótulo) ── */
+  function renderRotulos() {
+    const el = $('#rotulos');
+    const dados = somarPorRotulo(state.lancs).filter((d) => d.valor > 0)
+      .sort((a, b) => (a.key == null) - (b.key == null) || b.valor - a.valor);
+    const total = dados.reduce((s, d) => s + d.valor, 0);
+    if (!total) { el.innerHTML = '<p class="vazio-graf">Sem valores neste período.</p>'; return; }
+    const maximo = Math.max(...dados.map((d) => d.valor));
+
+    el.innerHTML = `<div class="hbarras" role="list" aria-label="Valor por rótulo, total de ${moedaTxt(total)}">${dados.map((d) => `
+      <div class="hb-linha" role="listitem" data-k="${esc(d.key ?? '_')}" data-tip="${tipHTML(d.texto, d.valor, d.valor / total)}">
+        <div class="hb-barra" style="--f:${(d.valor / maximo).toFixed(4)};background:${corDe(d.key)}"><span class="hb-rot">${esc(d.texto)}</span></div>
+        <span class="hb-val">${moedaTxt(d.valor)}</span>
+      </div>`).join('')}</div>`;
   }
 
   /* ── Barras empilhadas ── */
@@ -476,11 +509,30 @@
   }
 
   /* ───────────── Rótulos ───────────── */
-  let pop = null;
-  function fecharPop() { if (pop) { pop.remove(); pop = null; } }
+  let pop = null, popAncora = null;
+  function fecharPop() { if (pop) { pop.remove(); pop = null; popAncora = null; } }
+
+  // Posiciona o popover junto à âncora, dentro da área realmente visível.
+  // No celular o teclado encolhe o visualViewport, então o cálculo é refeito quando ele abre.
+  function posicionarPop() {
+    if (!pop) return;
+    const vv = window.visualViewport;
+    const vx = vv ? vv.offsetLeft : 0, vy = vv ? vv.offsetTop : 0;
+    const vw = vv ? vv.width : innerWidth, vh = vv ? vv.height : innerHeight;
+    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    const r = popAncora && popAncora.isConnected ? popAncora.getBoundingClientRect() : { top: vy + 8, bottom: vy + 8, left: vx + 8 };
+    const minTop = vy + 8, maxTop = vy + vh - ph - 8;
+    let top = r.bottom + 6;
+    if (top > maxTop) top = r.top - ph - 6;
+    top = Math.max(minTop, Math.min(top, maxTop));
+    const left = Math.max(vx + 8, Math.min(r.left, vx + vw - pw - 8));
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+  }
 
   function abrirRotulo(l, ancora) {
     fecharPop(); fecharMenu();
+    popAncora = ancora;
     const afetados = state.linhas.filter((x) => x.chaveNome === l.chaveNome).length;
     pop = document.createElement('div');
     pop.className = 'pop'; pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', `Rótulo de ${l.nome}`);
@@ -518,14 +570,8 @@
       else if (e.key === 'Escape') { e.stopPropagation(); fecharPop(); if (ancora.isConnected) ancora.focus(); }
     });
 
-    // posição junto à âncora, sem sair da tela
-    const r = ancora.getBoundingClientRect();
-    const pw = pop.offsetWidth, ph = pop.offsetHeight;
-    let top = r.bottom + 6;
-    if (top + ph > innerHeight - 8) top = Math.max(8, r.top - ph - 6);
-    pop.style.top = `${top}px`;
-    pop.style.left = `${Math.max(8, Math.min(r.left, innerWidth - pw - 8))}px`;
-    input.focus(); input.select();
+    posicionarPop();
+    input.focus({ preventScroll: true }); input.select(); // preventScroll: o navegador não rola a página ao abrir o teclado
   }
 
   async function salvarRotulo(l, texto) {
@@ -580,7 +626,7 @@
       <p>${dicas[e.codigo] || dicas.leitura}</p>
       <button class="btn" type="button" data-acao="tentar">Tentar de novo</button>
     </div>`;
-    $('#kpis').innerHTML = ''; $('#pizza').innerHTML = ''; $('#barras').innerHTML = '';
+    $('#kpis').innerHTML = ''; $('#pizza').innerHTML = ''; $('#rotulos').innerHTML = ''; $('#barras').innerHTML = '';
     renderTopo();
     document.body.classList.add('sem-dados');
   }
@@ -594,7 +640,7 @@
         <button class="btn" type="submit">Entrar</button>
       </div>
     </form>`;
-    $('#kpis').innerHTML = ''; $('#pizza').innerHTML = ''; $('#barras').innerHTML = '';
+    $('#kpis').innerHTML = ''; $('#pizza').innerHTML = ''; $('#rotulos').innerHTML = ''; $('#barras').innerHTML = '';
     renderTopo();
     document.body.classList.add('sem-dados');
     $('#campoToken').focus();
@@ -648,8 +694,22 @@
     if (menuAberto && !e.target.closest('.periodo')) fecharMenu();
     if (pop && !e.target.closest('.pop') && !e.target.closest('[data-acao="rotular"]')) fecharPop();
   });
-  window.addEventListener('scroll', (e) => { if (pop && !pop.contains(e.target)) fecharPop(); }, true);
-  window.addEventListener('resize', fecharPop);
+  // No celular, abrir o teclado dispara 'resize' e 'scroll'. Isso NÃO deve fechar o popover:
+  // ele só é reposicionado. Mudança de largura (girar a tela) ou rolagem sem teclado ainda fecham.
+  const telaToque = matchMedia('(pointer: coarse)');
+  let larguraJanela = innerWidth;
+  window.addEventListener('scroll', (e) => {
+    if (!pop || pop.contains(e.target)) return;
+    if (telaToque.matches && pop.contains(document.activeElement)) { posicionarPop(); return; }
+    fecharPop();
+  }, true);
+  window.addEventListener('resize', () => {
+    if (innerWidth !== larguraJanela) { larguraJanela = innerWidth; fecharPop(); } else posicionarPop();
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', posicionarPop);
+    window.visualViewport.addEventListener('scroll', posicionarPop);
+  }
 
   // Setas ← → trocam de período
   document.addEventListener('keydown', (e) => {
@@ -671,9 +731,9 @@
   document.addEventListener('mouseover', (e) => {
     const t = e.target.closest('[data-tip]');
     if (t) { tip.innerHTML = t.dataset.tip; tip.hidden = false; posTip(e); }
-    const k = e.target.closest('#pizza [data-k], #barras [data-k]');
+    const k = e.target.closest('#pizza [data-k], #rotulos [data-k], #barras [data-k]');
     if (k) {
-      const box = k.closest('#pizza, #barras');
+      const box = k.closest('#pizza, #rotulos, #barras');
       box.classList.add('dim');
       box.querySelectorAll(`[data-k="${CSS.escape(k.dataset.k)}"]`).forEach((n) => n.classList.add('ativo'));
     }
@@ -681,9 +741,9 @@
   document.addEventListener('mousemove', (e) => { if (!tip.hidden) posTip(e); });
   document.addEventListener('mouseout', (e) => {
     if (e.target.closest('[data-tip]')) tip.hidden = true;
-    const k = e.target.closest('#pizza [data-k], #barras [data-k]');
+    const k = e.target.closest('#pizza [data-k], #rotulos [data-k], #barras [data-k]');
     if (k) {
-      const box = k.closest('#pizza, #barras');
+      const box = k.closest('#pizza, #rotulos, #barras');
       box.classList.remove('dim');
       box.querySelectorAll('.ativo').forEach((n) => n.classList.remove('ativo'));
     }
