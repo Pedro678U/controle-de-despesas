@@ -29,6 +29,8 @@
     etiqueta: svgI('<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".6" fill="currentColor"/>'),
     repetir: svgI('<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>'),
     atualizar: svgI('<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>'),
+    enviar: svgI('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>'),
+    fechar: svgI('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
   };
 
   const LOGOS = { nubank: 'logos/nubank.svg', bradesco: 'logos/bradesco.svg', itau: 'logos/itau.svg' };
@@ -83,6 +85,18 @@
       if (!r.ok) throw new Error('Falha ao salvar');
       return r.json();
     },
+    // Como o post, mas aceita FormData (upload de PDF) e preserva a mensagem do servidor.
+    async enviar(url, corpo) {
+      const form = corpo instanceof FormData;
+      let r;
+      try {
+        r = await fetch(`${API_BASE}${url}`, { method: 'POST', headers: cabecalhos(form ? {} : { 'Content-Type': 'application/json' }), body: form ? corpo : JSON.stringify(corpo) });
+      } catch { throw Object.assign(new Error('Não consegui falar com o servidor.'), { codigo: 'servidor' }); }
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 401) throw Object.assign(new Error('Token incorreto ou expirado.'), { codigo: 'nao_autorizado' });
+      if (!r.ok) throw Object.assign(new Error(j.detalhe || `Erro ${r.status}`), { codigo: j.erro || 'erro', dados: j });
+      return j;
+    },
   };
   const msgFalhaSalvar = (e, padrao) => {
     if (e && e.codigo === 'nao_autorizado') { Token.limpar(); return 'Acesso expirado. Recarregue a página e informe o token de novo.'; }
@@ -124,6 +138,7 @@
     });
     state.rotulos = d.rotulos || {};
     state.recorrentes = new Set(d.recorrentes || []);
+    state.importacao = d.importacao || null;   // { ativo, ocr, max_mb } — ausente em servidores antigos
     construirPeriodos();
   }
 
@@ -288,6 +303,8 @@
     $('#selo').hidden = !state.sel || !ehProjetado(state.sel);
     $('#ant').innerHTML = ICONE.esq; $('#prox').innerHTML = ICONE.dir; $('#seta').innerHTML = ICONE.baixo;
     $('#btnAtualizar').innerHTML = ICONE.atualizar;
+    $('#btnImportar').innerHTML = ICONE.enviar;
+    $('#btnImportar').hidden = !(state.importacao && state.importacao.ativo);
     $('#ant').disabled = i <= 0;
     $('#prox').disabled = i < 0 || i >= state.periodos.length - 1;
     $('#btnAtual').hidden = !state.sel || state.sel === state.padrao;
@@ -605,6 +622,233 @@
     }
   }
 
+  /* ───────────── Importar faturas (PDF → planilha) ───────────── */
+  // Fluxo: 1) cada PDF é enviado e LIDO pelo servidor (nada é gravado); 2) você confere;
+  // 3) só ao clicar em "Gravar" as linhas entram na planilha.
+  const dlg = $('#importar');
+  const imp = { itens: [], seq: 0, fila: false };
+  const BANCOS = ['Bradesco', 'Itaú', 'Nubank'];
+  const centavosTxt = (c) => moedaTxt(c / 100);
+  $('#impFechar').innerHTML = ICONE.fechar;
+
+  const restTxt = (n) => (n == null ? '' : n === 0 ? 'última parcela' : n === 1 ? '1 restante' : `${n} restantes`);
+
+  function opcoesPeriodo() {
+    const h = new Date();
+    const mesHoje = `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, '0')}`;
+    return [...new Set([...state.periodos, mesHoje])].sort();
+  }
+
+  const opcoesPeriodoHTML = (sel) => opcoesPeriodo()
+    .map((id) => `<option value="${id}"${id === sel ? ' selected' : ''}>${nomePeriodo(id)}${state.reais.has(id) ? '' : ' · sem lançamentos'}</option>`)
+    .join('');
+
+  function abrirImportar() {
+    fecharPop(); fecharMenu();
+    if (!imp.itens.some((i) => i.estado === 'lendo' || i.estado === 'fila')) { imp.itens = []; $('#impLista').innerHTML = ''; }
+    const ids = opcoesPeriodo();
+    const padrao = state.sel && ids.includes(state.sel) ? state.sel : ids[ids.length - 1];
+    $('#impPeriodo').innerHTML = opcoesPeriodoHTML(padrao);
+    dlg.showModal();
+  }
+
+  function adicionarArquivos(lista) {
+    const limite = (state.importacao?.max_mb || 15) * 1024 * 1024;
+    for (const f of lista) {
+      if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') { toast(`"${f.name}" não é um PDF.`); continue; }
+      if (imp.itens.some((i) => i.file.name === f.name && i.file.size === f.size)) { toast(`"${f.name}" já está na lista.`); continue; }
+      const it = { id: ++imp.seq, file: f, estado: f.size > limite ? 'grande' : 'fila', senha: '', banco: '', conferido: false, periodoId: $('#impPeriodo').value, periodoManual: false };
+      imp.itens.push(it);
+      atualizarItem(it);
+    }
+    processarFila();
+  }
+
+  // Um PDF por vez: o servidor lê um de cada vez e o OCR/leitura usa bastante CPU.
+  async function processarFila() {
+    if (imp.fila) return;
+    imp.fila = true;
+    try { for (let it; (it = imp.itens.find((i) => i.estado === 'fila'));) await lerItem(it); }
+    finally { imp.fila = false; }
+  }
+
+  async function lerItem(it) {
+    it.estado = 'lendo'; it.msg = ''; it.erroGravar = ''; it.duplicado = null;
+    atualizarItem(it);
+    const fd = new FormData();
+    fd.append('arquivo', it.file, it.file.name);
+    if (it.senha) fd.append('senha', it.senha);
+    if (it.banco) fd.append('banco', it.banco);
+    try {
+      const r = await API.enviar('/api/faturas/previa', fd);
+      it.resp = r; it.estado = r.status; it.msg = r.mensagem || ''; it.conferido = false;
+      if (r.status === 'ok') it.senha = '';   // não guarda a senha depois de usada
+    } catch (e) {
+      it.estado = 'falha'; it.msg = msgFalhaSalvar(e, e.message);
+    }
+    atualizarItem(it);
+  }
+
+  async function gravarItem(it, forcar) {
+    const periodoId = it.periodoId;
+    it.gravando = true; it.erroGravar = ''; atualizarItem(it);
+    try {
+      const j = await API.enviar('/api/faturas/gravar', {
+        periodo: periodoId, banco: it.resp.banco, forcar,
+        linhas: it.resp.lancamentos.map((l) => ({ nome: l.nome, centavos: l.centavos, parcelas_restantes: l.parcelas_restantes })),
+      });
+      it.estado = 'gravado'; it.gravadas = j.gravadas; it.periodoId = periodoId; it.duplicado = null;
+      await carregar(true);   // o painel já mostra o que acabou de entrar
+      if (state.periodos.includes(periodoId)) selecionar(periodoId);
+    } catch (e) {
+      if (e.codigo === 'ja_gravado') it.duplicado = e.dados;
+      else it.erroGravar = msgFalhaSalvar(e, e.message);
+    } finally {
+      it.gravando = false; atualizarItem(it);
+    }
+  }
+
+  function conferenciaHTML(r) {
+    const c = r.conferencia;
+    const sels = [];
+    if (c.bate === true) sels.push('<span class="imp-sel imp-sel-ok">Soma confere com o total da fatura</span>');
+    else if (c.bate === false) sels.push(`<span class="imp-sel imp-sel-alerta">Não confere: lido ${centavosTxt(c.soma_lida_centavos)}, fatura ${centavosTxt(c.total_fatura_centavos)}</span>`);
+    else sels.push('<span class="imp-sel">Total da fatura não encontrado para conferir</span>');
+    if (c.total_a_pagar_centavos != null) {
+      const igual = c.total_a_pagar_centavos === r.total_a_gravar_centavos;
+      sels.push(`<span class="imp-sel${igual ? ' imp-sel-ok' : ''}">Total a pagar da fatura: ${centavosTxt(c.total_a_pagar_centavos)}</span>`);
+    }
+    if (r.leitura === 'ocr') sels.push('<span class="imp-sel imp-sel-alerta">Lido por OCR: confira com atenção</span>');
+    return `<div class="imp-sels">${sels.join('')}</div>`;
+  }
+
+  function deixadosHTML(r) {
+    const a = r.abatidos, n = [];
+    if (a.pares.length) n.push(`${a.pares.length} lançamento(s) cancelado(s) por estorno de mesmo valor`);
+    for (const g of a.grupos) n.push(`${esc(g.negativo.nome)} (${centavosTxt(g.negativo.centavos)}) estornou ${g.positivos.length} lançamentos de uma vez`);
+    for (const x of a.negativos_sem_par) n.push(`${esc(x.nome)} (−${centavosTxt(x.centavos)}): estorno sem lançamento correspondente, descartado`);
+    for (const x of a.pagamentos) n.push(`${esc(x.nome)}: pagamento da fatura, ignorado`);
+    return n.length ? `<details class="imp-det"><summary>O que ficou de fora (${n.length})</summary><ul>${n.map((t) => `<li>${t}</li>`).join('')}</ul></details>` : '';
+  }
+
+  function okHTML(it) {
+    const r = it.resp;
+    const exige = r.conferencia.bate === false || r.leitura === 'ocr';   // leitura duvidosa: pede confirmação explícita
+    const linhas = r.lancamentos.map((l) => `<div class="imp-lin">
+        <span class="txt" title="${esc(l.nome)}">${esc(l.nome)}${l.tipo === 'encargo' ? '<span class="chip">encargo</span>' : ''}</span>
+        <span class="rest">${restTxt(l.parcelas_restantes)}</span>
+        <span class="valor">${moeda(l.centavos / 100)}</span>
+      </div>`).join('');
+    const dup = it.duplicado
+      ? `<div class="imp-aviso"><p>${esc(it.duplicado.detalhe)} Gravar de novo vai duplicar esses lançamentos.</p>
+           <div class="imp-botoes"><button class="btn sec" type="button" data-imp="cancelar-dup">Cancelar</button><button class="btn" type="button" data-imp="gravar-forcado">Gravar mesmo assim</button></div></div>`
+      : '';
+    const acao = it.duplicado ? '' : `
+      ${exige ? `<label class="imp-confirma"><input type="checkbox" data-imp="conferi"${it.conferido ? ' checked' : ''}> Conferi os lançamentos e quero gravar mesmo assim</label>` : ''}
+      <div class="imp-rodape">
+        <label class="imp-per"><span>Gravar em</span><select class="pop-input" data-imp="periodo" aria-label="Período de ${esc(it.file.name)}"${it.gravando ? ' disabled' : ''}>${opcoesPeriodoHTML(it.periodoId)}</select></label>
+        <button class="btn" type="button" data-imp="gravar"${it.gravando || (exige && !it.conferido) ? ' disabled' : ''}>${it.gravando ? 'Gravando…' : `Gravar ${r.lancamentos.length} lançamentos`}</button>
+      </div>`;
+    return `<div class="imp-resumo">${logo(r.banco)}<strong>${esc(r.banco)}</strong><span class="imp-total">${r.lancamentos.length} lançamentos · ${centavosTxt(r.total_a_gravar_centavos)}</span></div>
+      ${conferenciaHTML(r)}
+      <details class="imp-det"><summary>Ver lançamentos</summary><div class="imp-tab">${linhas}</div></details>
+      ${deixadosHTML(r)}
+      ${it.erroGravar ? `<p class="imp-msg imp-erro">${esc(it.erroGravar)}</p>` : ''}
+      ${dup}${acao}`;
+  }
+
+  function itemHTML(it) {
+    const nome = esc(it.file.name);
+    let corpo;
+    switch (it.estado) {
+      case 'fila': corpo = '<p class="imp-msg">Na fila…</p>'; break;
+      case 'lendo': corpo = '<p class="imp-msg"><span class="imp-spin"></span>Lendo a fatura…</p>'; break;
+      case 'grande': corpo = `<p class="imp-msg imp-erro">Arquivo acima de ${state.importacao?.max_mb || 15} MB.</p>`; break;
+      case 'senha_necessaria':
+      case 'senha_incorreta':
+        corpo = `<form class="imp-form" data-form="senha"><p class="imp-msg${it.estado === 'senha_incorreta' ? ' imp-erro' : ''}">${esc(it.msg)}</p>
+          <div class="imp-linha"><input class="pop-input" type="password" autocomplete="off" placeholder="Senha do PDF" aria-label="Senha do PDF ${nome}" required><button class="btn" type="submit">Abrir</button></div></form>`;
+        break;
+      case 'banco_nao_identificado':
+        corpo = `<form class="imp-form" data-form="banco"><p class="imp-msg">${esc(it.msg)}</p>
+          <div class="imp-linha"><select class="pop-input" aria-label="Banco da fatura ${nome}">${BANCOS.map((b) => `<option>${b}</option>`).join('')}</select><button class="btn" type="submit">Continuar</button></div></form>`;
+        break;
+      case 'ok': corpo = okHTML(it); break;
+      case 'gravado': corpo = `<p class="imp-msg imp-certo">Gravado: ${it.gravadas} lançamentos de ${esc(it.resp.banco)} em ${nomePeriodo(it.periodoId)}.</p>`; break;
+      default: corpo = `<p class="imp-msg imp-erro">${esc(it.msg || 'Não foi possível ler este PDF.')}</p>`;   // sem_lancamentos, ocr_indisponivel, erro, falha
+    }
+    const ocupado = it.estado === 'lendo' || it.gravando;
+    return `<article class="imp-item" data-id="${it.id}">
+      <div class="imp-cab"><span class="imp-nome" title="${nome}">${nome}</span>
+        <button class="ib" type="button" data-imp="remover" aria-label="Remover ${nome} da lista" title="Remover"${ocupado ? ' disabled' : ''}>${ICONE.fechar}</button></div>
+      ${corpo}</article>`;
+  }
+
+  // Troca só o cartão do arquivo que mudou (não apaga a senha que você está digitando nos outros)
+  function atualizarItem(it) {
+    if (!imp.itens.includes(it)) return;
+    const lista = $('#impLista');
+    const atual = $(`[data-id="${it.id}"]`, lista);
+    const abertos = atual ? [...atual.querySelectorAll('details')].map((d) => d.open) : [];
+    const novo = document.createElement('div');
+    novo.innerHTML = itemHTML(it);
+    const el = novo.firstElementChild;
+    el.querySelectorAll('details').forEach((d, i) => { d.open = Boolean(abertos[i]); });
+    if (atual) atual.replaceWith(el); else lista.appendChild(el);
+    const campo = $('input[type="password"], select', el);
+    if (campo && !atual) campo.focus({ preventScroll: true });
+  }
+
+  const itemDe = (el) => { const a = el.closest('.imp-item'); return a ? imp.itens.find((i) => i.id === Number(a.dataset.id)) : null; };
+
+  $('#btnImportar').addEventListener('click', abrirImportar);
+  $('#impFechar').addEventListener('click', () => dlg.close());
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });   // clique no fundo escuro
+
+  const drop = $('#impDrop'), campoArq = $('#impArquivos');
+  drop.addEventListener('click', () => campoArq.click());
+  campoArq.addEventListener('change', () => { adicionarArquivos([...campoArq.files]); campoArq.value = ''; });
+  ['dragenter', 'dragover'].forEach((n) => drop.addEventListener(n, (e) => { e.preventDefault(); drop.classList.add('sobre'); }));
+  ['dragleave', 'drop'].forEach((n) => drop.addEventListener(n, (e) => { e.preventDefault(); drop.classList.remove('sobre'); }));
+  drop.addEventListener('drop', (e) => adicionarArquivos([...e.dataTransfer.files]));
+
+  $('#impLista').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-imp]');
+    const it = b && itemDe(b);
+    if (!it) return;
+    const acao = b.dataset.imp;
+    if (acao === 'remover') { imp.itens = imp.itens.filter((i) => i !== it); b.closest('.imp-item').remove(); }
+    else if (acao === 'gravar') gravarItem(it, false);
+    else if (acao === 'gravar-forcado') gravarItem(it, true);
+    else if (acao === 'cancelar-dup') { it.duplicado = null; atualizarItem(it); }
+  });
+  // Marcar "conferi" só habilita o botão (sem redesenhar o cartão, para não fechar a lista de lançamentos)
+  $('#impLista').addEventListener('change', (e) => {
+    const it = itemDe(e.target);
+    if (!it) return;
+    if (e.target.dataset.imp === 'periodo') { it.periodoId = e.target.value; it.periodoManual = true; return; }
+    if (e.target.dataset.imp !== 'conferi') return;
+    it.conferido = e.target.checked;
+    $('[data-imp="gravar"]', e.target.closest('.imp-item')).disabled = !it.conferido;
+  });
+  // Trocar o período padrão muda as faturas ainda não gravadas, exceto as que você ajustou uma a uma
+  $('#impPeriodo').addEventListener('change', (e) => {
+    for (const it of imp.itens) {
+      if (it.estado === 'gravado' || it.periodoManual) continue;
+      it.periodoId = e.target.value;
+      if (it.estado === 'ok') atualizarItem(it);
+    }
+  });
+  $('#impLista').addEventListener('submit', (e) => {
+    const f = e.target.closest('[data-form]');
+    const it = f && itemDe(f);
+    if (!it) return;
+    e.preventDefault();
+    if (f.dataset.form === 'senha') it.senha = $('input', f).value;
+    else it.banco = $('select', f).value;
+    lerItem(it);
+  });
+
   /* ───────────── Avisos ───────────── */
   let tToast;
   function toast(msg) {
@@ -714,7 +958,7 @@
   // Setas ← → trocam de período
   document.addEventListener('keydown', (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || menuAberto || pop) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || menuAberto || pop || $('#importar').open) return;
     if (e.target.closest && e.target.closest('.barra')) return;
     if (e.key === 'ArrowLeft') { mover(-1); }
     else if (e.key === 'ArrowRight') { mover(1); }

@@ -28,7 +28,10 @@
           <button class="atual" id="btnAtual" type="button" hidden>Ir para o atual</button>
         </div>
 
-        <button class="ib" id="btnAtualizar" type="button" aria-label="Atualizar a partir da planilha" title="Atualizar a partir da planilha"></button>
+        <div class="acoes-topo">
+          <button class="ib" id="btnImportar" type="button" aria-label="Importar faturas em PDF" title="Importar faturas em PDF" hidden></button>
+          <button class="ib" id="btnAtualizar" type="button" aria-label="Atualizar a partir da planilha" title="Atualizar a partir da planilha"></button>
+        </div>
       </header>
 
       <p class="aviso" id="aviso" hidden></p>
@@ -52,6 +55,25 @@
     </aside>
 
   </div>
+
+  <dialog id="importar" class="dlg" aria-labelledby="t-importar">
+    <header class="dlg-topo">
+      <h2 id="t-importar">Importar faturas</h2>
+      <button class="ib" id="impFechar" type="button" aria-label="Fechar"></button>
+    </header>
+    <div class="dlg-corpo">
+      <label class="imp-periodo">
+        <span>Período padrão <small>(cada fatura pode ter o seu)</small></span>
+        <select id="impPeriodo" class="pop-input"></select>
+      </label>
+      <button class="imp-drop" id="impDrop" type="button">
+        <span class="imp-drop-t">Solte as faturas em PDF aqui</span>
+        <span class="imp-drop-s">ou clique para escolher os arquivos</span>
+      </button>
+      <input id="impArquivos" type="file" accept="application/pdf,.pdf" multiple hidden>
+      <div id="impLista" class="imp-lista" aria-live="polite"></div>
+    </div>
+  </dialog>
 
   <div id="tip" class="tip" role="tooltip" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
