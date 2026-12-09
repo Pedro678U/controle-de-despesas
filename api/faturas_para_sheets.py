@@ -64,14 +64,27 @@ except ImportError:                     # versões antigas: a exceção já vem 
 # CONFIGURAÇÃO
 # ═════════════════════════════════════════════════════════════════════════════
 PASTA_SCRIPT = Path(__file__).resolve().parent
-VERSAO = "2026-12-04a (senha em PDF · Itaú sem espaços · grupos de negativos · encargos Nubank · API)"
+VERSAO = "2026-12-05a (senha em PDF · Itaú sem espaços · grupos de negativos · encargos Nubank · API · mesmas variáveis do Render)"
 
 # ID da planilha (o trecho entre /d/ e /edit na URL) ou a URL completa.
-ID_PLANILHA = os.environ.get("SHEET_ID", "1QhHfyymsidtu1Ote1KRVlNFEhG4vrhDe9PUd-tnGSTI")
+# Lê SHEET_ID ou PLANILHA_ID (o nome que o painel usa no Render).
+ID_PLANILHA = (os.environ.get("SHEET_ID") or os.environ.get("PLANILHA_ID")
+               or "1QhHfyymsidtu1Ote1KRVlNFEhG4vrhDe9PUd-tnGSTI")
+
+
+def _credenciais_padrao() -> str:
+    """Mesma ordem do painel: variável GOOGLE_CREDENTIALS (no Render é /etc/secrets/credenciais.json),
+    depois um credenciais.json ao lado deste script e, por fim, o caminho antigo do seu PC."""
+    if os.environ.get("GOOGLE_CREDENTIALS"):
+        return os.environ["GOOGLE_CREDENTIALS"]
+    ao_lado = PASTA_SCRIPT / "credenciais.json"
+    return str(ao_lado) if ao_lado.is_file() else "C:\\Users\\Pedro\\Downloads\\credentials.json"
+
+
 # JSON da conta de serviço do Google (a planilha precisa estar compartilhada
 # com o e-mail dessa conta, como Editor). Caminho relativo vale a partir da
 # pasta atual ou da pasta deste script.
-ARQUIVO_CREDENCIAIS = os.environ.get("GOOGLE_CREDENTIALS", "C:\\Users\\Pedro\\Downloads\\credentials.json")
+ARQUIVO_CREDENCIAIS = _credenciais_padrao()
 NOME_ABA = "BD"                      # a aba precisa existir na planilha
 
 # Senhas de PDF a tentar automaticamente (além de --senha e da variável PDF_SENHAS,
