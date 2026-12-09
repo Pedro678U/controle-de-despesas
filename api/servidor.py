@@ -16,6 +16,8 @@ import hmac
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -46,6 +48,11 @@ R2_BUCKET = os.getenv("R2_BUCKET", "").strip()
 R2_OBJETO = os.getenv("R2_OBJETO", "metadados.json")
 USA_R2 = all([R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET])
 
+# Importação de faturas em PDF (usa faturas_para_sheets.py, que fica nesta mesma pasta)
+IMPORTAR_FATURAS = os.getenv("IMPORTAR_FATURAS", "1") != "0"   # "0" desliga o recurso
+IMPORTAR_MAX_MB = float(os.getenv("IMPORTAR_MAX_MB", "15"))    # tamanho máximo de cada PDF
+SENHAS_PDF = [s for s in os.getenv("PDF_SENHAS", "").split(";") if s]  # senhas de PDF tentadas sozinhas
+
 PORTA = int(os.getenv("PORTA", "5050"))  # só no modo local; no Render quem define é o gunicorn
 ARQUIVO_META = BASE / "metadados.json"
 # ────────────────────────────────────────────────────────────────────────────────────────
@@ -64,7 +71,9 @@ app = Flask(
     static_folder=str(PAGINA) if PAGINA.is_dir() else None,
     static_url_path="",
 )
-app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # as requisições da página são minúsculas
+LIMITE_JSON = 64 * 1024  # as requisições comuns da página são minúsculas
+LIMITE_UPLOAD = int(IMPORTAR_MAX_MB * 1024 * 1024) + 256 * 1024  # 1 PDF + campos do formulário
+app.config["MAX_CONTENT_LENGTH"] = LIMITE_UPLOAD  # teto geral; as rotas comuns são limitadas abaixo
 
 if ORIGENS:
     from flask_cors import CORS
@@ -92,6 +101,20 @@ def exigir_token():
     if not hmac.compare_digest(enviado.encode("utf-8"), API_TOKEN.encode("utf-8")):
         return jsonify(erro="nao_autorizado", detalhe="Token ausente ou incorreto."), 401
     return None
+
+
+@app.before_request
+def limitar_corpo():
+    """Só a rota de upload de PDF pode receber corpo grande; as demais seguem com o limite pequeno."""
+    if request.path.startswith("/api/") and request.path != "/api/faturas/previa":
+        if (request.content_length or 0) > LIMITE_JSON:
+            return jsonify(erro="requisicao_grande", detalhe="Requisição grande demais."), 413
+    return None
+
+
+@app.errorhandler(413)
+def corpo_grande(_e):
+    return jsonify(erro="arquivo_grande", detalhe=f"Arquivo acima de {IMPORTAR_MAX_MB:g} MB."), 413
 
 
 # ───────────────────────── Leitura da planilha ─────────────────────────
@@ -304,6 +327,7 @@ def api_dados():
         rotulos=meta["rotulos"],
         recorrentes=meta["recorrentes"],
         atualizado_em=datetime.now().isoformat(timespec="seconds"),
+        importacao=_info_importacao(),
     )
 
 
@@ -342,6 +366,243 @@ def api_recorrente():
     except Exception as e:
         return _falha_meta(e)
     return jsonify(meta)
+
+
+# ───────────────────────── Importação de faturas (PDF → planilha) ─────────────────────────
+# Duas etapas, sem estado no servidor:
+#   POST /api/faturas/previa  (multipart: 1 PDF)  → lê e devolve os lançamentos para conferência; não grava.
+#   POST /api/faturas/gravar  (JSON)              → grava na planilha o que o usuário confirmou.
+_motor = None
+_motor_falhou = False
+_vaga_leitura = threading.BoundedSemaphore(1)  # ler PDF usa CPU e memória: uma leitura por vez
+_trava_gravacao = threading.Lock()
+
+
+def _faturas():
+    """Carrega faturas_para_sheets só quando preciso; sem as bibliotecas de PDF o painel segue normal."""
+    global _motor, _motor_falhou
+    if _motor is None and not _motor_falhou:
+        try:
+            import faturas_para_sheets as motor
+
+            _motor = motor
+        except ImportError:
+            _motor_falhou = True
+    return _motor
+
+
+def _info_importacao():
+    if not IMPORTAR_FATURAS or _faturas() is None:
+        return {"ativo": False}
+    return {"ativo": True, "ocr": shutil.which("tesseract") is not None, "max_mb": IMPORTAR_MAX_MB}
+
+
+def _motor_ou_erro():
+    if not IMPORTAR_FATURAS or _faturas() is None:
+        return None, (
+            jsonify(
+                erro="importacao_indisponivel",
+                detalhe="Importação indisponível neste servidor (instale pdfplumber, pypdfium2, pytesseract e pillow).",
+            ),
+            501,
+        )
+    return _motor, None
+
+
+def _salvar_pdf(arquivo, destino):
+    """Grava o upload em disco respeitando o limite. Devolve None se deu certo, ou 'grande' / 'nao_pdf'."""
+    limite = int(IMPORTAR_MAX_MB * 1024 * 1024)
+    tamanho, cabeca = 0, b""
+    with open(destino, "wb") as f:
+        while bloco := arquivo.stream.read(1024 * 1024):
+            tamanho += len(bloco)
+            if tamanho > limite:
+                return "grande"
+            if len(cabeca) < 1024:
+                cabeca += bloco[: 1024 - len(cabeca)]
+            f.write(bloco)
+    return None if b"%PDF-" in cabeca else "nao_pdf"
+
+
+def _lanc_json(motor, l, tipo="lancamento"):
+    restantes = motor.parcelas_restantes(l)
+    return {
+        "nome": l.nome,
+        "centavos": l.centavos,
+        "tipo": tipo,  # "lancamento" ou "encargo"
+        "parcela_atual": l.parcela[0] if l.parcela else None,
+        "parcela_total": l.parcela[1] if l.parcela else None,
+        "parcelas_restantes": None if restantes == "" else restantes,
+    }
+
+
+def _simples(l):
+    return {"nome": l.nome, "centavos": l.centavos}
+
+
+def _analisar_pdf(motor, caminho, senhas, banco):
+    try:
+        from pytesseract import TesseractNotFoundError
+    except ImportError:  # pragma: no cover
+        TesseractNotFoundError = ()
+
+    try:
+        senha = next((s for s in ["", *senhas] if motor.pdf_abre_com(caminho, s)), None)
+    except Exception:
+        return {"status": "erro", "mensagem": "O arquivo não é um PDF válido ou está corrompido."}
+    if senha is None:
+        return {
+            "status": "senha_incorreta" if senhas else "senha_necessaria",
+            "mensagem": "Senha incorreta." if senhas else "PDF protegido por senha.",
+        }
+    try:
+        a = motor.analisar_fatura(caminho, senha, banco=banco)
+    except motor.BancoNaoIdentificado:
+        return {"status": "banco_nao_identificado", "bancos": list(motor.BANCOS),
+                "mensagem": "Não encontrei o nome do banco; informe qual é."}
+    except TesseractNotFoundError:
+        return {"status": "ocr_indisponivel",
+                "mensagem": "Este PDF é uma imagem (sem texto) e o servidor não tem OCR. "
+                            "Baixe a fatura em PDF direto do app do banco."}
+    except Exception:
+        app.logger.exception("falha ao ler um PDF de fatura")  # o detalhe fica só no log do servidor
+        return {"status": "erro", "mensagem": "Não consegui ler este PDF."}
+
+    res, liq = a.res, a.liq
+    if not res.lancamentos and not res.extras:
+        return {"status": "sem_lancamentos", "banco": a.banco, "leitura": a.modo,
+                "mensagem": "Nenhum lançamento encontrado neste PDF."}
+    extras = {id(e) for e in res.extras}
+    return {
+        "status": "ok",
+        "banco": a.banco,
+        "leitura": a.modo,  # "texto" ou "ocr"
+        "lancamentos": [_lanc_json(motor, l, "encargo" if id(l) in extras else "lancamento") for l in a.finais],
+        "total_a_gravar_centavos": sum(l.centavos for l in a.finais),
+        "conferencia": {
+            "soma_lida_centavos": liq.soma_bruta,
+            "total_fatura_centavos": res.total_informado,
+            "bate": a.bate,  # None = não consegui ler o total da fatura
+            "total_a_pagar_centavos": res.total_fatura,  # informativo (Nubank)
+        },
+        "abatidos": {
+            "pares": [{"negativo": _simples(n), "positivo": _simples(p)} for n, p in liq.pares],
+            "grupos": [{"negativo": _simples(n), "positivos": [_simples(p) for p in g]} for n, g in liq.grupos],
+            "negativos_sem_par": [_simples(n) for n in liq.negativos_sem_par],
+            "pagamentos": [_simples(p) for p in liq.pagamentos],
+        },
+    }
+
+
+@app.post("/api/faturas/previa")
+def api_faturas_previa():
+    motor, erro = _motor_ou_erro()
+    if erro:
+        return erro
+    arquivo = request.files.get("arquivo")
+    if arquivo is None:
+        return jsonify(erro="requisicao_invalida", detalhe="Envie o PDF no campo 'arquivo'."), 400
+    banco = (request.form.get("banco") or "").strip() or None
+    if banco is not None and banco not in motor.BANCOS:
+        return jsonify(erro="requisicao_invalida", detalhe=f"Banco inválido. Use: {', '.join(motor.BANCOS)}."), 400
+    senhas = list(dict.fromkeys(s for s in [request.form.get("senha", ""), *SENHAS_PDF] if s))
+    if any(len(s) > 128 for s in senhas):
+        return jsonify(erro="requisicao_invalida", detalhe="Senha inválida."), 400
+
+    if not _vaga_leitura.acquire(timeout=30):
+        return jsonify(erro="ocupado", detalhe="O servidor está lendo outra fatura. Tente de novo em instantes."), 503
+    try:
+        with tempfile.TemporaryDirectory(prefix="fatura_") as pasta:  # apagada ao sair
+            caminho = os.path.join(pasta, "fatura.pdf")  # nunca usa o nome enviado como caminho
+            problema = _salvar_pdf(arquivo, caminho)
+            if problema == "grande":
+                return jsonify(erro="arquivo_grande", detalhe=f"Arquivo acima de {IMPORTAR_MAX_MB:g} MB."), 413
+            if problema == "nao_pdf":
+                return jsonify(erro="nao_pdf", detalhe="Este arquivo não é um PDF."), 415
+            resultado = _analisar_pdf(motor, caminho, senhas, banco)
+    finally:
+        _vaga_leitura.release()
+    return jsonify(resultado)
+
+
+def _anexar_linhas(linhas):
+    """Acrescenta as linhas ao fim da aba. Texto fica como texto e número como número (RAW)."""
+    if PLANILHA_LOCAL:  # teste sem o Google: grava no .xlsx
+        import openpyxl
+
+        wb = openpyxl.load_workbook(PLANILHA_LOCAL)
+        for linha in linhas:
+            wb.worksheets[0].append(linha)
+        wb.save(PLANILHA_LOCAL)
+    else:
+        import gspread
+
+        cliente = gspread.service_account(filename=ARQUIVO_CREDENCIAIS)
+        cliente.open_by_key(PLANILHA_ID).worksheet(ABA).append_rows(linhas, value_input_option="RAW", table_range="A1")
+    with _trava_cache:
+        _cache["linhas"] = None  # o painel relê a planilha na próxima chamada
+
+
+def _linhas_validas(bruto):
+    """Valida o que a página mandou gravar. Devolve (linhas, None) ou (None, mensagem)."""
+    if not isinstance(bruto, list) or not 1 <= len(bruto) <= 300:
+        return None, "Informe de 1 a 300 lançamentos."
+    saida = []
+    for item in bruto:
+        if not isinstance(item, dict):
+            return None, "Lançamento inválido."
+        nome = re.sub(r"[\x00-\x1f]", " ", str(item.get("nome", ""))).strip()
+        centavos, restantes = item.get("centavos"), item.get("parcelas_restantes")
+        if not 0 < len(nome) <= 120:
+            return None, "Nome de lançamento inválido."
+        if isinstance(centavos, bool) or not isinstance(centavos, int) or not 0 < centavos <= 100_000_000:
+            return None, f"Valor inválido em '{nome}'."
+        if restantes is not None and (isinstance(restantes, bool) or not isinstance(restantes, int) or not 0 <= restantes <= 999):
+            return None, f"Parcelas restantes inválidas em '{nome}'."
+        saida.append((nome, restantes, centavos))
+    return saida, None
+
+
+@app.post("/api/faturas/gravar")
+def api_faturas_gravar():
+    motor, erro = _motor_ou_erro()
+    if erro:
+        return erro
+    corpo = request.get_json(silent=True) or {}
+    periodo, banco = _periodo(corpo.get("periodo", "")), corpo.get("banco")
+    if not periodo or banco not in motor.BANCOS:
+        return jsonify(erro="requisicao_invalida", detalhe="Período ou banco inválido."), 400
+    itens, problema = _linhas_validas(corpo.get("linhas"))
+    if problema:
+        return jsonify(erro="requisicao_invalida", detalhe=problema), 400
+
+    if corpo.get("forcar") is not True:
+        try:  # evita duplicar por reenvio: já há lançamentos deste banco neste período?
+            existentes = sum(
+                1 for l in carregar_linhas(forcar=True)
+                if l["periodo"] == periodo and _sem_acento(l["instituicao"]) == _sem_acento(banco)
+            )
+        except Exception as e:
+            return jsonify(erro="leitura", detalhe=f"{type(e).__name__}: {e}"), 502
+        if existentes:
+            return jsonify(
+                erro="ja_gravado",
+                linhas_existentes=existentes,
+                detalhe=f"Já há {existentes} lançamento(s) de {banco} neste período.",
+            ), 409
+
+    ano, mes = periodo.split("-")
+    texto_periodo = f"{mes}/{ano}"  # o mesmo formato que a planilha já usa (11/2026)
+    linhas = [[texto_periodo, banco, nome, "" if restantes is None else restantes, round(centavos / 100, 2)]
+              for nome, restantes, centavos in itens]
+    try:
+        with _trava_gravacao:
+            _anexar_linhas(linhas)
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        dica = " Compartilhe a planilha com o e-mail da conta de serviço como Editor." if status in (403, 404) else ""
+        return jsonify(erro="gravacao", detalhe=f"Não foi possível gravar na planilha ({type(e).__name__}).{dica}"), 502
+    return jsonify(gravadas=len(linhas), total_centavos=sum(c for _, _, c in itens))
 
 
 if __name__ == "__main__":
