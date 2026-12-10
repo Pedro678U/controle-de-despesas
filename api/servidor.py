@@ -50,8 +50,34 @@ USA_R2 = all([R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET])
 
 # Importação de faturas em PDF (usa faturas_para_sheets.py, que fica nesta mesma pasta)
 IMPORTAR_FATURAS = os.getenv("IMPORTAR_FATURAS", "1") != "0"   # "0" desliga o recurso
-IMPORTAR_MAX_MB = float(os.getenv("IMPORTAR_MAX_MB", "15"))    # tamanho máximo de cada PDF
-SENHAS_PDF = [s for s in os.getenv("PDF_SENHAS", "").split(";") if s]  # senhas de PDF tentadas sozinhas
+try:
+    IMPORTAR_MAX_MB = float(os.getenv("IMPORTAR_MAX_MB") or "15")  # tamanho máximo de cada PDF
+except ValueError:  # vazio ou inválido (ex.: "15MB"): usa o padrão em vez de impedir o servidor de iniciar
+    IMPORTAR_MAX_MB = 15.0
+
+
+def _ler_senhas_pdf():
+    """Senhas de PDF tentadas sozinhas. Duas fontes opcionais, que se somam:
+      • variável de ambiente PDF_SENHAS;
+      • Secret File do Render chamado PDF_SENHAS (fica em /etc/secrets/PDF_SENHAS; outro caminho em PDF_SENHAS_ARQUIVO).
+    Em ambas, uma senha por linha ou separadas por ";". Espaços e quebras de linha nas pontas são ignorados."""
+    textos = [os.getenv("PDF_SENHAS", "")]
+    try:
+        textos.append(Path(os.getenv("PDF_SENHAS_ARQUIVO") or "/etc/secrets/PDF_SENHAS").read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError):
+        pass  # sem o arquivo: usa só a variável
+    senhas = []
+    for texto in textos:
+        for parte in re.split(r"[;\r\n]+", texto):
+            parte = parte.strip()
+            if parte and parte not in senhas:
+                senhas.append(parte)
+    return senhas
+
+
+SENHAS_PDF = _ler_senhas_pdf()
+if SENHAS_PDF:
+    print(f"{len(SENHAS_PDF)} senha(s) de PDF carregada(s) para tentativa automática.")  # só a quantidade, nunca as senhas
 
 PORTA = int(os.getenv("PORTA", "5050"))  # só no modo local; no Render quem define é o gunicorn
 ARQUIVO_META = BASE / "metadados.json"
@@ -394,7 +420,8 @@ def _faturas():
 def _info_importacao():
     if not IMPORTAR_FATURAS or _faturas() is None:
         return {"ativo": False}
-    return {"ativo": True, "ocr": shutil.which("tesseract") is not None, "max_mb": IMPORTAR_MAX_MB}
+    return {"ativo": True, "ocr": shutil.which("tesseract") is not None, "max_mb": IMPORTAR_MAX_MB,
+            "senhas_automaticas": len(SENHAS_PDF)}
 
 
 def _motor_ou_erro():
@@ -440,7 +467,7 @@ def _simples(l):
     return {"nome": l.nome, "centavos": l.centavos}
 
 
-def _analisar_pdf(motor, caminho, senhas, banco):
+def _analisar_pdf(motor, caminho, senhas, banco, digitou=False):
     try:
         from pytesseract import TesseractNotFoundError
     except ImportError:  # pragma: no cover
@@ -452,8 +479,9 @@ def _analisar_pdf(motor, caminho, senhas, banco):
         return {"status": "erro", "mensagem": "O arquivo não é um PDF válido ou está corrompido."}
     if senha is None:
         return {
-            "status": "senha_incorreta" if senhas else "senha_necessaria",
-            "mensagem": "Senha incorreta." if senhas else "PDF protegido por senha.",
+            # "incorreta" só quando a pessoa digitou uma senha; as automáticas que falham não contam
+            "status": "senha_incorreta" if digitou else "senha_necessaria",
+            "mensagem": "Senha incorreta." if digitou else "PDF protegido por senha.",
         }
     try:
         a = motor.analisar_fatura(caminho, senha, banco=banco)
@@ -519,7 +547,7 @@ def api_faturas_previa():
                 return jsonify(erro="arquivo_grande", detalhe=f"Arquivo acima de {IMPORTAR_MAX_MB:g} MB."), 413
             if problema == "nao_pdf":
                 return jsonify(erro="nao_pdf", detalhe="Este arquivo não é um PDF."), 415
-            resultado = _analisar_pdf(motor, caminho, senhas, banco)
+            resultado = _analisar_pdf(motor, caminho, senhas, banco, digitou=bool(request.form.get("senha")))
     finally:
         _vaga_leitura.release()
     return jsonify(resultado)
