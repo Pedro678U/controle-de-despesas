@@ -7,3 +7,4 @@ pdfplumber>=0.11,<0.12
 pypdfium2>=4.30
 pytesseract>=0.3.10
 pillow>=10
+requests>=2.31
