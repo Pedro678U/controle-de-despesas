@@ -1,0 +1,225 @@
+"""
+Open Finance via Pluggy (uso pessoal, conector MeuPluggy): lê contas, faturas e transações de cartão.
+
+Este módulo só fala com a Pluggy e converte os dados; quem decide o que mostrar e gravar é o servidor.
+Nada aqui grava na planilha.
+
+Configuração (variável de ambiente OU Secret File do Render com o mesmo nome, em /etc/secrets/<NOME>):
+  PLUGGY_CLIENT_ID       Client ID da sua aplicação no Dashboard da Pluggy
+  PLUGGY_CLIENT_SECRET   Client Secret (a Pluggy só o mostra uma vez ao gerar)
+  PLUGGY_ITEM_IDS        itens do MeuPluggy, um por banco, no formato  nome=itemId  separados por ";" ou
+                         por linha. Ex.:  itau=1111-...;bradesco=2222-...;nubank=3333-...
+                         O nome (itau, bradesco, nubank) diz de qual banco é cada item.
+  PLUGGY_BASE_URL        (opcional) outro endereço da API, p.ex. para testes
+(CLIENT_ID / CLIENT_SECRET também são aceitos como nomes alternativos.)
+"""
+import os
+import re
+import threading
+import time
+import unicodedata
+from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+import requests
+
+TIMEOUT = 25            # segundos por chamada
+VALIDADE_CHAVE = 100 * 60   # a chave da API vale ~2 h; renovamos antes (e de novo se vier 401/403)
+JANELA_DIAS = 75        # quantos dias antes do vencimento procurar as transações de uma fatura
+MAX_PAGINAS = 40        # trava de segurança (500 transações por página)
+
+
+def _base():
+    return os.getenv("PLUGGY_BASE_URL", "https://api.pluggy.ai").rstrip("/")
+
+
+def _config(nome):
+    """Variável de ambiente ou Secret File do Render com o mesmo nome. Vazio se não houver."""
+    valor = os.getenv(nome, "").strip()
+    if valor:
+        return valor
+    try:
+        return Path(f"/etc/secrets/{nome}").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _sem_acento(txt):
+    t = unicodedata.normalize("NFD", str(txt))
+    return "".join(c for c in t if unicodedata.category(c) != "Mn").lower().strip()
+
+
+class PluggyErro(Exception):
+    """Falha ao falar com a Pluggy. `mensagem` é segura para mostrar ao usuário (sem segredos)."""
+
+    def __init__(self, codigo, mensagem):
+        super().__init__(mensagem)
+        self.codigo, self.mensagem = codigo, mensagem
+
+
+def itens_configurados():
+    """Lê PLUGGY_ITEM_IDS. Devolve [(nome_ou_None, item_id)]."""
+    saida = []
+    for parte in re.split(r"[;\r\n]+", _config("PLUGGY_ITEM_IDS")):
+        parte = parte.strip()
+        if not parte:
+            continue
+        nome, _, item_id = parte.rpartition("=") if "=" in parte else ("", "", parte)
+        item_id = item_id.strip()
+        if re.fullmatch(r"[0-9a-fA-F-]{20,}", item_id):
+            saida.append((nome.strip() or None, item_id))
+    return saida
+
+
+def credenciais():
+    return (_config("PLUGGY_CLIENT_ID") or _config("CLIENT_ID"),
+            _config("PLUGGY_CLIENT_SECRET") or _config("CLIENT_SECRET"))
+
+
+def configurado():
+    cid, csec = credenciais()
+    return bool(cid and csec and itens_configurados())
+
+
+class Pluggy:
+    def __init__(self):
+        self._chave = None
+        self._valida_ate = 0.0
+        self._trava = threading.Lock()
+
+    # ── autenticação e chamadas ─────────────────────────────────────────────
+    def _obter_chave(self):
+        with self._trava:
+            if self._chave and time.time() < self._valida_ate:
+                return self._chave
+            cid, csec = credenciais()
+            if not (cid and csec):
+                raise PluggyErro("config", "Open Finance não configurado (Client ID/Secret da Pluggy).")
+            try:
+                r = requests.post(f"{_base()}/auth", json={"clientId": cid, "clientSecret": csec}, timeout=TIMEOUT)
+            except requests.RequestException:
+                raise PluggyErro("indisponivel", "Não consegui falar com a Pluggy.")
+            if r.status_code in (401, 403):
+                raise PluggyErro("auth", "A Pluggy recusou o Client ID/Secret. Confira as credenciais.")
+            if r.status_code >= 400:
+                raise PluggyErro("erro", f"A Pluggy recusou a autenticação (HTTP {r.status_code}).")
+            self._chave = r.json().get("apiKey")
+            self._valida_ate = time.time() + VALIDADE_CHAVE
+            return self._chave
+
+    def _invalidar(self):
+        with self._trava:
+            self._chave, self._valida_ate = None, 0.0
+
+    def _get(self, caminho, params=None):
+        """GET autenticado. `caminho` pode já trazer a query string (cursor da paginação)."""
+        for tentativa in (1, 2):
+            try:
+                r = requests.get(f"{_base()}{caminho}", params=params,
+                                 headers={"X-API-KEY": self._obter_chave()}, timeout=TIMEOUT)
+            except requests.RequestException:
+                raise PluggyErro("indisponivel", "Não consegui falar com a Pluggy.")
+            if r.status_code in (401, 403) and tentativa == 1:
+                self._invalidar()  # a chave pode ter vencido: renova uma vez
+                continue
+            break
+        if r.status_code == 429:
+            raise PluggyErro("limite", "Limite de consultas da Pluggy atingido. Tente de novo mais tarde.")
+        if r.status_code == 404:
+            raise PluggyErro("nao_encontrado", "A Pluggy não encontrou o item (confira o itemId).")
+        if r.status_code >= 400:
+            raise PluggyErro("erro", f"A Pluggy recusou a consulta (HTTP {r.status_code}).")
+        return r.json()
+
+    # ── recursos ────────────────────────────────────────────────────────────
+    def item(self, item_id):
+        return self._get(f"/items/{item_id}")
+
+    def contas(self, item_id):
+        return self._get("/accounts", {"itemId": item_id}).get("results", [])
+
+    def faturas(self, account_id):
+        saida, pagina = [], 1
+        while pagina <= 10:
+            r = self._get("/bills", {"accountId": account_id, "page": pagina, "pageSize": 50})
+            saida += r.get("results", [])
+            if pagina >= int(r.get("totalPages") or 1):
+                break
+            pagina += 1
+        return saida
+
+    def transacoes(self, account_id, de, ate):
+        """Transações da conta entre as datas (v2, paginada por cursor: o `next` já vem pronto)."""
+        saida = []
+        r = self._get("/v2/transactions", {"accountId": account_id, "dateFrom": de.isoformat(), "dateTo": ate.isoformat()})
+        for _ in range(MAX_PAGINAS):
+            saida += r.get("results", [])
+            proximo = r.get("next")
+            if not proximo:
+                return saida
+            r = self._get(f"/v2/transactions{proximo}")
+        raise PluggyErro("erro", "Transações demais para uma única fatura (parei por segurança).")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Seleção da fatura e conversão (funções puras: não falam com a rede)
+# ═════════════════════════════════════════════════════════════════════════════
+def data_iso(txt):
+    """'2026-11-10T00:00:00.000Z' ou '2026-11-10' → date."""
+    return datetime.fromisoformat(str(txt).replace("Z", "+00:00")).date()
+
+
+def banco_do_rotulo(motor, rotulo):
+    """'itau' → 'Itaú', 'Bradesco ' → 'Bradesco'. None se o nome não for de um banco conhecido."""
+    alvo = _sem_acento(rotulo or "")
+    return next((b for b in motor.BANCOS if _sem_acento(b) == alvo), None)
+
+
+def mes_do_vencimento(periodo_id):
+    """O período P (AAAA-MM) corresponde à fatura que vence no mês seguinte (ex.: 2026-10 → vence em nov/2026)."""
+    ano, mes = (int(x) for x in periodo_id.split("-"))
+    return (ano + 1, 1) if mes == 12 else (ano, mes + 1)
+
+
+def fatura_do_periodo(faturas, periodo_id):
+    """A fatura que vence no mês seguinte ao período. Se houver mais de uma, a de vencimento mais tardio."""
+    ano, mes = mes_do_vencimento(periodo_id)
+    candidatas = []
+    for f in faturas:
+        try:
+            venc = data_iso(f["dueDate"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if (venc.year, venc.month) == (ano, mes):
+            candidatas.append((venc, f))
+    return max(candidatas, key=lambda t: t[0])[1] if candidatas else None
+
+
+def centavos(valor):
+    return int((Decimal(str(valor)) * 100).to_integral_value(ROUND_HALF_UP))
+
+
+def converter(motor, transacoes, bill_id):
+    """Transações de UMA fatura → ([Lancamento], [pagamentos]).
+    Só entram as que têm o `billId` desta fatura. O sinal já é o do seu parser: compra positiva, estorno negativo.
+    Pagamentos da fatura (operationType) ficam à parte e nunca são gravados."""
+    lancs, pagamentos = [], []
+    for t in transacoes:
+        meta = t.get("creditCardMetadata") or {}
+        if meta.get("billId") != bill_id or t.get("amount") is None:
+            continue
+        descricao = (t.get("description") or t.get("descriptionRaw") or "").strip()
+        base, parcela = motor.separa_parcela(descricao)
+        n, total = meta.get("installmentNumber"), meta.get("totalInstallments")
+        if isinstance(n, int) and isinstance(total, int) and 1 <= n <= total:
+            parcela = (n, total)  # o dado estruturado vale mais que o texto
+        l = motor.Lancamento(motor.limpar_nome(base) or "Sem descrição", centavos(t["amount"]), parcela)
+        (pagamentos if t.get("operationType") in ("PAGAMENTO", "PAGAMENTO_FATURA") else lancs).append(l)
+    return lancs, pagamentos
+
+
+def janela(fatura):
+    """Intervalo de datas onde procurar as transações da fatura."""
+    venc = data_iso(fatura["dueDate"])
+    return venc - timedelta(days=JANELA_DIAS), venc + timedelta(days=3)

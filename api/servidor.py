@@ -421,7 +421,7 @@ def _info_importacao():
     if not IMPORTAR_FATURAS or _faturas() is None:
         return {"ativo": False}
     return {"ativo": True, "ocr": shutil.which("tesseract") is not None, "max_mb": IMPORTAR_MAX_MB,
-            "senhas_automaticas": len(SENHAS_PDF)}
+            "senhas_automaticas": len(SENHAS_PDF), "openfinance": {"ativo": _of_ativo()}}
 
 
 def _motor_ou_erro():
@@ -631,6 +631,176 @@ def api_faturas_gravar():
         dica = " Compartilhe a planilha com o e-mail da conta de serviço como Editor." if status in (403, 404) else ""
         return jsonify(erro="gravacao", detalhe=f"Não foi possível gravar na planilha ({type(e).__name__}).{dica}"), 502
     return jsonify(gravadas=len(linhas), total_centavos=sum(c for _, _, c in itens))
+
+
+# ───────────────────────── Open Finance (via Pluggy / MeuPluggy) ─────────────────────────
+# Alternativa ao PDF: busca a fatura do cartão direto do banco. O resultado tem o MESMO formato da leitura
+# de PDF, então a conferência e a gravação (/api/faturas/gravar) são as mesmas. Nada aqui grava na planilha.
+_of_mod = None
+_of_falhou = False
+_pluggy = None
+_cache_of = {"chave": None, "quando": 0.0, "dados": None}
+_trava_of = threading.Lock()
+CACHE_OF_SEGUNDOS = 60  # evita repetir as mesmas consultas (a Pluggy e os bancos têm limites de uso)
+
+
+def _of():
+    """Carrega openfinance.py só quando preciso (precisa da biblioteca 'requests')."""
+    global _of_mod, _of_falhou
+    if _of_mod is None and not _of_falhou:
+        try:
+            import openfinance
+
+            _of_mod = openfinance
+        except ImportError:
+            _of_falhou = True
+    return _of_mod
+
+
+def _of_ativo():
+    return bool(IMPORTAR_FATURAS and _faturas() is not None and _of() is not None and _of().configurado())
+
+
+def _of_ou_erro():
+    """(openfinance, motor, cliente, None) ou (None, None, None, resposta_de_erro)."""
+    global _pluggy
+    if not _of_ativo():
+        return None, None, None, (
+            jsonify(
+                erro="openfinance_indisponivel",
+                detalhe="Open Finance não configurado neste servidor (PLUGGY_CLIENT_ID, PLUGGY_CLIENT_SECRET e PLUGGY_ITEM_IDS).",
+            ),
+            501,
+        )
+    if _pluggy is None:
+        _pluggy = _of().Pluggy()
+    return _of(), _faturas(), _pluggy, None
+
+
+def _erro_pluggy(e):
+    return jsonify(erro="openfinance", codigo=e.codigo, detalhe=e.mensagem), (429 if e.codigo == "limite" else 502)
+
+
+@app.get("/api/openfinance/status")
+def api_of_status():
+    if not _of_ativo():
+        return jsonify(ativo=False)
+    of = _of()
+    return jsonify(ativo=True, itens=[{"nome": nome, "final": item_id[-6:]} for nome, item_id in of.itens_configurados()])
+
+
+@app.get("/api/openfinance/contas")
+def api_of_contas():
+    """Contas e cartões de cada banco conectado (saldos e limites), só para consulta."""
+    of, motor, pluggy, erro = _of_ou_erro()
+    if erro:
+        return erro
+    saida = []
+    try:
+        for rotulo, item_id in of.itens_configurados():
+            item = pluggy.item(item_id)
+            saida.append({
+                "nome": rotulo,
+                "banco": of.banco_do_rotulo(motor, rotulo),
+                "situacao": item.get("status"),
+                "autorizacao_expira_em": item.get("consentExpiresAt"),
+                "contas": [
+                    {"id": c.get("id"), "tipo": c.get("type"), "subtipo": c.get("subtype"), "nome": c.get("name"),
+                     "saldo": c.get("balance"), "moeda": c.get("currencyCode"), "dados_de_credito": c.get("creditData")}
+                    for c in pluggy.contas(item_id)
+                ],
+            })
+    except of.PluggyErro as e:
+        return _erro_pluggy(e)
+    return jsonify(itens=saida)
+
+
+def _resultado_fatura(of, motor, banco, conta, fatura, transacoes):
+    venc = of.data_iso(fatura["dueDate"])
+    base = {"banco": banco, "titulo": f"{banco} · fatura com vencimento {venc:%d/%m/%Y} · Open Finance",
+            "cartao": conta.get("name"), "leitura": "open_finance"}
+    lancs, pagamentos = of.converter(motor, transacoes, fatura.get("id"))
+    if not lancs:
+        tem_vinculo = any((t.get("creditCardMetadata") or {}).get("billId") for t in transacoes)
+        return {**base, "status": "sem_lancamentos", "mensagem": (
+            "Nenhum lançamento encontrado para esta fatura." if tem_vinculo
+            else "As transações deste banco não trazem o vínculo com a fatura; use o PDF.")}
+    liq = motor.liquidar(lancs)
+    total = of.centavos(fatura["totalAmount"])
+    return {
+        **base,
+        "status": "ok",
+        "fatura": {"vencimento": venc.isoformat(), "total_centavos": total},
+        "lancamentos": [_lanc_json(motor, l) for l in liq.finais],
+        "total_a_gravar_centavos": sum(l.centavos for l in liq.finais),
+        "conferencia": {
+            "soma_lida_centavos": liq.soma_bruta,
+            "total_fatura_centavos": total,
+            "bate": liq.soma_bruta == total,  # soma dos lançamentos (sem pagamentos) = total da fatura?
+            "total_a_pagar_centavos": None,
+        },
+        "abatidos": {
+            "pares": [{"negativo": _simples(n), "positivo": _simples(p)} for n, p in liq.pares],
+            "grupos": [{"negativo": _simples(n), "positivos": [_simples(p) for p in g]} for n, g in liq.grupos],
+            "negativos_sem_par": [_simples(n) for n in liq.negativos_sem_par],
+            "pagamentos": [_simples(p) for p in [*liq.pagamentos, *pagamentos]],
+        },
+    }
+
+
+def _of_item(of, motor, pluggy, rotulo, item_id, periodo):
+    banco = of.banco_do_rotulo(motor, rotulo)
+    if banco is None:
+        return [{"status": "erro", "titulo": f"{rotulo or 'Item'} · Open Finance",
+                 "mensagem": "Dê o nome do banco ao item em PLUGGY_ITEM_IDS (ex.: itau=<itemId>)."}]
+    titulo = f"{banco} · Open Finance"
+    item = pluggy.item(item_id)
+    codigo = (item.get("error") or {}).get("code")
+    if codigo == "USER_AUTHORIZATION_EXPIRED":
+        return [{"status": "consentimento_expirado", "banco": banco, "titulo": titulo,
+                 "mensagem": "A autorização do MeuPluggy venceu (dura 1 ano). Renove no Dashboard da Pluggy: Demo → Connect Account → MeuPluggy."}]
+    if item.get("status") == "LOGIN_ERROR":
+        return [{"status": "erro", "banco": banco, "titulo": titulo,
+                 "mensagem": f"A conexão deste banco no MeuPluggy está com erro ({codigo or 'sem código'}). Reconecte-o em meu.pluggy.ai."}]
+    cartoes = [c for c in pluggy.contas(item_id) if c.get("type") == "CREDIT" and c.get("subtype") in (None, "CREDIT_CARD")]
+    if not cartoes:
+        return [{"status": "sem_fatura", "banco": banco, "titulo": titulo, "mensagem": "Nenhum cartão de crédito neste item."}]
+    saida = []
+    for conta in cartoes:
+        faturas = pluggy.faturas(conta["id"])
+        fatura = of.fatura_do_periodo(faturas, periodo)
+        if fatura is None:
+            ano, mes = of.mes_do_vencimento(periodo)
+            vencs = sorted({of.data_iso(f["dueDate"]) for f in faturas if f.get("dueDate")}, reverse=True)[:4]
+            saida.append({"status": "sem_fatura", "banco": banco, "titulo": titulo, "cartao": conta.get("name"),
+                          "mensagem": f"Nenhuma fatura vence em {mes:02d}/{ano}."
+                                      + (" Vencimentos disponíveis: " + ", ".join(f"{d:%d/%m/%Y}" for d in vencs) + "." if vencs else "")})
+            continue
+        de, ate = of.janela(fatura)
+        saida.append(_resultado_fatura(of, motor, banco, conta, fatura, pluggy.transacoes(conta["id"], de, ate)))
+    return saida
+
+
+@app.get("/api/openfinance/faturas")
+def api_of_faturas():
+    """Pré-visualização das faturas do período (vencimento no mês seguinte), uma por cartão. Não grava."""
+    of, motor, pluggy, erro = _of_ou_erro()
+    if erro:
+        return erro
+    periodo = _periodo(request.args.get("periodo", ""))
+    if not periodo:
+        return jsonify(erro="requisicao_invalida", detalhe="Informe o período (ex.: 2026-11)."), 400
+    with _trava_of:
+        if _cache_of["chave"] == periodo and time.time() - _cache_of["quando"] < CACHE_OF_SEGUNDOS:
+            return jsonify(resultados=_cache_of["dados"])
+        try:
+            resultados = []
+            for rotulo, item_id in of.itens_configurados():
+                resultados += _of_item(of, motor, pluggy, rotulo, item_id, periodo)
+        except of.PluggyErro as e:
+            return _erro_pluggy(e)
+        _cache_of.update(chave=periodo, quando=time.time(), dados=resultados)
+    return jsonify(resultados=resultados)
 
 
 if __name__ == "__main__":
