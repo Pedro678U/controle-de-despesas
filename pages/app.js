@@ -85,6 +85,16 @@
       if (!r.ok) throw new Error('Falha ao salvar');
       return r.json();
     },
+    // GET que preserva a mensagem de erro do servidor (usado pelo Open Finance).
+    async buscar(url) {
+      let r;
+      try { r = await fetch(`${API_BASE}${url}`, { headers: cabecalhos({}) }); }
+      catch { throw Object.assign(new Error('Não consegui falar com o servidor.'), { codigo: 'servidor' }); }
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 401) throw Object.assign(new Error('Token incorreto ou expirado.'), { codigo: 'nao_autorizado' });
+      if (!r.ok) throw Object.assign(new Error(j.detalhe || `Erro ${r.status}`), { codigo: j.erro || 'erro', dados: j });
+      return j;
+    },
     // Como o post, mas aceita FormData (upload de PDF) e preserva a mensagem do servidor.
     async enviar(url, corpo) {
       const form = corpo instanceof FormData;
@@ -649,6 +659,7 @@
     const ids = opcoesPeriodo();
     const padrao = state.sel && ids.includes(state.sel) ? state.sel : ids[ids.length - 1];
     $('#impPeriodo').innerHTML = opcoesPeriodoHTML(padrao);
+    $('#impOFbox').hidden = !state.importacao?.openfinance?.ativo;
     dlg.showModal();
   }
 
@@ -719,6 +730,7 @@
       sels.push(`<span class="imp-sel${igual ? ' imp-sel-ok' : ''}">Total a pagar da fatura: ${centavosTxt(c.total_a_pagar_centavos)}</span>`);
     }
     if (r.leitura === 'ocr') sels.push('<span class="imp-sel imp-sel-alerta">Lido por OCR: confira com atenção</span>');
+    if (r.leitura === 'open_finance') sels.push(`<span class="imp-sel">Via Open Finance${r.cartao ? ` · ${esc(r.cartao)}` : ''}</span>`);
     return `<div class="imp-sels">${sels.join('')}</div>`;
   }
 
@@ -800,6 +812,33 @@
   }
 
   const itemDe = (el) => { const a = el.closest('.imp-item'); return a ? imp.itens.find((i) => i.id === Number(a.dataset.id)) : null; };
+
+  // Open Finance: o servidor busca a fatura do período em cada banco conectado e devolve no mesmo formato da leitura
+  // de PDF; daí em diante é igual: conferir, escolher o período e gravar.
+  async function buscarOpenFinance() {
+    const periodoId = $('#impPeriodo').value;
+    const botao = $('#impOF');
+    botao.disabled = true; botao.textContent = 'Buscando…';
+    for (const it of imp.itens.filter((i) => i.fonte === 'open_finance' && i.estado !== 'gravado')) {   // troca resultados antigos
+      imp.itens = imp.itens.filter((x) => x !== it);
+      $(`[data-id="${it.id}"]`, $('#impLista'))?.remove();
+    }
+    try {
+      const r = await API.buscar(`/api/openfinance/faturas?periodo=${encodeURIComponent(periodoId)}`);
+      for (const x of r.resultados) {
+        const it = { id: ++imp.seq, file: { name: x.titulo || 'Open Finance', size: 0 }, estado: x.status, resp: x, msg: x.mensagem || '',
+                     senha: '', banco: '', conferido: false, periodoId, periodoManual: false, fonte: 'open_finance' };
+        imp.itens.push(it);
+        atualizarItem(it);
+      }
+      if (!r.resultados.length) toast('Nenhuma fatura de cartão encontrada no Open Finance.');
+    } catch (e) {
+      toast(msgFalhaSalvar(e, e.message));
+    } finally {
+      botao.disabled = false; botao.textContent = 'Buscar do Open Finance';
+    }
+  }
+  $('#impOF').addEventListener('click', buscarOpenFinance);
 
   $('#btnImportar').addEventListener('click', abrirImportar);
   $('#impFechar').addEventListener('click', () => dlg.close());

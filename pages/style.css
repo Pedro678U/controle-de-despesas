@@ -310,6 +310,9 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .imp-drop-t { font-weight: 500; }
 .imp-drop-s { font-size: 12.5px; color: var(--muted); }
 
+.imp-of { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
+.imp-of .btn { border: 1px solid var(--line-strong); color: var(--ink); }
+.imp-of .btn:hover:not(:disabled) { background: var(--hover); }
 .imp-lista { display: grid; gap: 10px; }
 .imp-lista:empty { display: none; }
 .imp-item { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 10px; }
