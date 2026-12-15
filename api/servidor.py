@@ -421,7 +421,7 @@ def _info_importacao():
     if not IMPORTAR_FATURAS or _faturas() is None:
         return {"ativo": False}
     return {"ativo": True, "ocr": shutil.which("tesseract") is not None, "max_mb": IMPORTAR_MAX_MB,
-            "senhas_automaticas": len(SENHAS_PDF), "openfinance": {"ativo": _of_ativo()}}
+            "senhas_automaticas": len(SENHAS_PDF), "openfinance": _info_openfinance()}
 
 
 def _motor_ou_erro():
@@ -657,8 +657,30 @@ def _of():
     return _of_mod
 
 
+def _diagnostico_of():
+    """None se o Open Finance está pronto; senão, o motivo (para a tela e para /api/openfinance/status)."""
+    if not IMPORTAR_FATURAS:
+        return "a importação está desligada (IMPORTAR_FATURAS=0)"
+    if _faturas() is None:
+        return "faltam as bibliotecas de PDF (pdfplumber, pypdfium2, pytesseract, pillow)"
+    if _of() is None:
+        return "o arquivo openfinance.py não foi encontrado na pasta api/"
+    return _of().diagnostico()
+
+
+def _pluggy_em_configuracao():
+    """True se a pessoa já começou a configurar (alguma variável ou Secret File PLUGGY_* existe)."""
+    return any(os.getenv(n, "").strip() or Path(f"/etc/secrets/{n}").is_file()
+               for n in ("PLUGGY_CLIENT_ID", "PLUGGY_CLIENT_SECRET", "PLUGGY_ITEM_IDS"))
+
+
+def _info_openfinance():
+    motivo = _diagnostico_of()
+    return {"ativo": motivo is None, "motivo": motivo, "configurando": _pluggy_em_configuracao()}
+
+
 def _of_ativo():
-    return bool(IMPORTAR_FATURAS and _faturas() is not None and _of() is not None and _of().configurado())
+    return _diagnostico_of() is None
 
 
 def _of_ou_erro():
@@ -683,8 +705,9 @@ def _erro_pluggy(e):
 
 @app.get("/api/openfinance/status")
 def api_of_status():
-    if not _of_ativo():
-        return jsonify(ativo=False)
+    motivo = _diagnostico_of()
+    if motivo:
+        return jsonify(ativo=False, motivo=motivo)
     of = _of()
     return jsonify(ativo=True, itens=[{"nome": nome, "final": item_id[-6:]} for nome, item_id in of.itens_configurados()])
 

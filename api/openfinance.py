@@ -22,7 +22,10 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-import requests
+try:
+    import requests
+except ImportError:  # sem a biblioteca o módulo ainda carrega; o servidor explica o que falta
+    requests = None
 
 TIMEOUT = 25            # segundos por chamada
 VALIDADE_CHAVE = 100 * 60   # a chave da API vale ~2 h; renovamos antes (e de novo se vier 401/403)
@@ -34,13 +37,19 @@ def _base():
     return os.getenv("PLUGGY_BASE_URL", "https://api.pluggy.ai").rstrip("/")
 
 
+def _sem_aspas(txt):
+    """Tira aspas simples/duplas que a pessoa colou em volta do valor ('"abc"' → 'abc')."""
+    txt = txt.strip()
+    return txt[1:-1].strip() if len(txt) >= 2 and txt[0] == txt[-1] and txt[0] in "\"'" else txt
+
+
 def _config(nome):
     """Variável de ambiente ou Secret File do Render com o mesmo nome. Vazio se não houver."""
-    valor = os.getenv(nome, "").strip()
+    valor = _sem_aspas(os.getenv(nome, ""))
     if valor:
         return valor
     try:
-        return Path(f"/etc/secrets/{nome}").read_text(encoding="utf-8-sig").strip()
+        return _sem_aspas(Path(f"/etc/secrets/{nome}").read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError):
         return ""
 
@@ -62,13 +71,13 @@ def itens_configurados():
     """Lê PLUGGY_ITEM_IDS. Devolve [(nome_ou_None, item_id)]."""
     saida = []
     for parte in re.split(r"[;\r\n]+", _config("PLUGGY_ITEM_IDS")):
-        parte = parte.strip()
+        parte = _sem_aspas(parte)
         if not parte:
             continue
         nome, _, item_id = parte.rpartition("=") if "=" in parte else ("", "", parte)
-        item_id = item_id.strip()
+        item_id, nome = _sem_aspas(item_id), _sem_aspas(nome)
         if re.fullmatch(r"[0-9a-fA-F-]{20,}", item_id):
-            saida.append((nome.strip() or None, item_id))
+            saida.append((nome or None, item_id))
     return saida
 
 
@@ -77,9 +86,22 @@ def credenciais():
             _config("PLUGGY_CLIENT_SECRET") or _config("CLIENT_SECRET"))
 
 
-def configurado():
+def diagnostico():
+    """None se estiver tudo certo; senão, o que falta (em português, sem revelar nenhum valor)."""
+    if requests is None:
+        return "falta a biblioteca 'requests' (acrescente requests>=2.31 ao requirements.txt do Render)"
     cid, csec = credenciais()
-    return bool(cid and csec and itens_configurados())
+    if not cid:
+        return "falta PLUGGY_CLIENT_ID"
+    if not csec:
+        return "falta PLUGGY_CLIENT_SECRET"
+    if not itens_configurados():
+        return "PLUGGY_ITEM_IDS ausente ou fora do formato (use itau=<itemId>;bradesco=<itemId>;nubank=<itemId>)"
+    return None
+
+
+def configurado():
+    return diagnostico() is None
 
 
 class Pluggy:
