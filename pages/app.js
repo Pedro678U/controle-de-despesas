@@ -659,7 +659,12 @@
     const ids = opcoesPeriodo();
     const padrao = state.sel && ids.includes(state.sel) ? state.sel : ids[ids.length - 1];
     $('#impPeriodo').innerHTML = opcoesPeriodoHTML(padrao);
-    $('#impOFbox').hidden = !state.importacao?.openfinance?.ativo;
+    const of = state.importacao?.openfinance;
+    $('#impOFbox').hidden = !(of && (of.ativo || (of.configurando && of.motivo)));   // quem nunca configurou não vê nada
+    $('#impOF').hidden = !of?.ativo;
+    $('#impOFtxt').textContent = of?.ativo
+      ? 'Traz as faturas dos cartões direto do banco (que vencem no mês seguinte ao período).'
+      : `Open Finance indisponível: ${of?.motivo || 'não configurado'}.`;
     dlg.showModal();
   }
 
