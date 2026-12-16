@@ -31,6 +31,7 @@
     atualizar: svgI('<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>'),
     enviar: svgI('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>'),
     fechar: svgI('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
+    check: svgI('<path d="M20 6 9 17l-5-5"/>'),
   };
 
   const LOGOS = { nubank: 'logos/nubank.svg', bradesco: 'logos/bradesco.svg', itau: 'logos/itau.svg' };
@@ -54,6 +55,8 @@
     lancs: [],             // lançamentos do período selecionado (já com projeção)
     recolhidos: new Set(),
     cores: {},
+    faturas: [],           // faturas dos cartões e o pagamento identificado na conta (aba Conta)
+    contaDesde: null,
   };
   try { state.cores = JSON.parse(localStorage.getItem('painel.cores') || '{}'); } catch { state.cores = {}; }
 
@@ -148,6 +151,8 @@
     });
     state.rotulos = d.rotulos || {};
     state.recorrentes = new Set(d.recorrentes || []);
+    state.faturas = d.faturas || [];
+    state.contaDesde = d.conta_desde || null;
     state.importacao = d.importacao || null;   // { ativo, ocr, max_mb } — ausente em servidores antigos
     construirPeriodos();
   }
@@ -302,9 +307,11 @@
     renderTopo();
     renderLista();
     renderKpis();
+    renderFaturas();
     renderPizza();
     renderRotulos();
     renderBarras();
+    document.dispatchEvent(new CustomEvent('painel:render'));   // a tela da conta (conta.js) se redesenha junto
   }
 
   function renderTopo() {
@@ -378,6 +385,36 @@
     $('#kpis').innerHTML = `
       <div class="kpi"><div class="num">${moeda(total)}</div><div class="leg">${ehProjetado(state.sel) ? 'Total previsto' : 'Total do período'}</div></div>
       <div class="kpi"><div class="num">${qtd}</div><div class="leg">${qtd === 1 ? 'lançamento' : 'lançamentos'}</div></div>`;
+  }
+
+
+  /* ── Faturas do período: pagamento identificado na conta bancária ── */
+  const dataBR = (iso) => String(iso).slice(0, 10).split('-').reverse().join('/');
+  const diaMes = (iso) => dataBR(iso).slice(0, 5);
+  const hojeISO = () => { const h = new Date(); return `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, '0')}-${String(h.getDate()).padStart(2, '0')}`; };
+
+  function renderFaturas() {
+    const bloco = $('#blocoFaturas'), el = $('#faturas');
+    const lista = state.faturas.filter((f) => f.periodo === state.sel)
+      .sort((a, b) => a.vencimento.localeCompare(b.vencimento) || a.banco.localeCompare(b.banco, 'pt-BR'));
+    bloco.hidden = !lista.length;
+    if (!lista.length) { el.innerHTML = ''; return; }
+    const hoje = hojeISO();
+    el.innerHTML = lista.map((f) => {
+      const total = moedaTxt(f.total_centavos / 100);
+      let cls, txt, tip = '';
+      if (f.pago) {
+        cls = 'ok'; txt = `${ICONE.check}Paga em ${diaMes(f.pago.data)}`;
+        tip = ` data-tip="${esc(`<strong>Paga em ${dataBR(f.pago.data)}</strong><span>${esc(f.pago.banco)}${f.pago.conta ? ` · ${esc(f.pago.conta)}` : ''} · ${moedaTxt(f.pago.centavos / 100)}</span>`)}"`;
+      } else if (f.vencimento >= hoje) { cls = 'aberta'; txt = 'Em aberto'; }
+      else if (f.cobertura === false) { cls = 'aberta'; txt = 'Sem extrato do período'; }
+      else { cls = 'alerta'; txt = 'Pagamento não identificado'; }
+      return `<div class="fat"${tip}>
+        ${logo(f.banco)}
+        <div class="fat-txt"><strong>${esc(f.banco)}</strong><span>vence ${diaMes(f.vencimento)}</span></div>
+        <div class="fat-dir"><span class="fat-val">${total}</span><span class="fat-st ${cls}">${txt}</span></div>
+      </div>`;
+    }).join('');
   }
 
   /* ── Pizza (total por instituição) ── */
@@ -1002,6 +1039,7 @@
   // Setas ← → trocam de período
   document.addEventListener('keydown', (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (document.body.dataset.tela === 'conta') return;   // na tela da conta, quem trata as setas é o conta.js
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || menuAberto || pop || $('#importar').open) return;
     if (e.target.closest && e.target.closest('.barra')) return;
     if (e.key === 'ArrowLeft') { mover(-1); }
@@ -1036,6 +1074,14 @@
       box.querySelectorAll('.ativo').forEach((n) => n.classList.remove('ativo'));
     }
   });
+
+  // Peças compartilhadas com a tela da conta (conta.js): mesmo visual, mesmos rótulos, mesmo acesso à API.
+  window.Painel = {
+    $, esc, norm, nf, nfCompacto, moeda, moedaTxt, pct, nomePeriodo, periodoCurto, indiceMes, somaMeses,
+    ICONE, svgI, logo, corDe, ordemCor, tipHTML, API, Token, toast, msgFalhaSalvar, state, abrirRotulo, fecharPop, fecharMenu,
+    dataBR, diaMes, hojeISO,
+    recarregarCartoes: () => carregar(false),
+  };
 
   renderTopo();
   carregar();

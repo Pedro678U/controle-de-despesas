@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app">
+  <div class="app" id="telaCartoes">
 
     <main class="lista">
       <header class="topo">
@@ -28,6 +28,11 @@
           <button class="atual" id="btnAtual" type="button" hidden>Ir para o atual</button>
         </div>
 
+        <nav class="abas" aria-label="Telas">
+          <button class="aba" type="button" data-tela="cartoes" aria-current="page">Cartões</button>
+          <button class="aba" type="button" data-tela="conta">Conta</button>
+        </nav>
+
         <div class="acoes-topo">
           <button class="ib" id="btnImportar" type="button" aria-label="Importar faturas em PDF" title="Importar faturas em PDF" hidden></button>
           <button class="ib" id="btnAtualizar" type="button" aria-label="Atualizar a partir da planilha" title="Atualizar a partir da planilha"></button>
@@ -40,6 +45,10 @@
 
     <aside class="resumo" aria-label="Resumo do período">
       <section class="kpis" id="kpis" aria-label="Indicadores"></section>
+      <section class="bloco" id="blocoFaturas" aria-labelledby="t-faturas" hidden>
+        <h2 class="tit" id="t-faturas">Faturas do período</h2>
+        <div id="faturas"></div>
+      </section>
       <section class="bloco" aria-labelledby="t-pizza">
         <h2 class="tit" id="t-pizza">Valor por instituição</h2>
         <div id="pizza"></div>
@@ -51,6 +60,66 @@
       <section class="bloco" aria-labelledby="t-barras">
         <h2 class="tit" id="t-barras">Total por período</h2>
         <div id="barras"></div>
+      </section>
+    </aside>
+
+  </div>
+
+  <div class="app" id="telaConta" hidden>
+
+    <main class="lista">
+      <header class="topo">
+        <h1 class="sr">Movimentações da conta por período</h1>
+
+        <div class="periodo" role="group" aria-label="Seletor de período">
+          <button class="ib" id="cAnt" type="button" aria-label="Período anterior"></button>
+          <button class="rotulo-periodo" id="cBtnPeriodo" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span id="cTxtPeriodo">…</span>
+            <span class="seta" id="cSeta"></span>
+          </button>
+          <button class="ib" id="cProx" type="button" aria-label="Próximo período"></button>
+          <button class="atual" id="cBtnAtual" type="button" hidden>Ir para o atual</button>
+        </div>
+
+        <nav class="abas" aria-label="Telas">
+          <button class="aba" type="button" data-tela="cartoes" aria-current="page">Cartões</button>
+          <button class="aba" type="button" data-tela="conta">Conta</button>
+        </nav>
+
+        <div class="acoes-topo">
+          <button class="ib" id="cBtnSync" type="button" aria-label="Sincronizar com o Open Finance" title="Sincronizar com o Open Finance" hidden></button>
+          <button class="ib" id="cBtnAtualizar" type="button" aria-label="Atualizar a partir da planilha" title="Atualizar a partir da planilha"></button>
+        </div>
+      </header>
+
+      <div class="filtros" id="cFiltros" hidden>
+        <div class="seg" role="group" aria-label="Tipo de movimentação">
+          <button type="button" data-tipo="todas" aria-pressed="true">Todas</button>
+          <button type="button" data-tipo="entradas" aria-pressed="false">Entradas</button>
+          <button type="button" data-tipo="saidas" aria-pressed="false">Saídas</button>
+        </div>
+        <label class="busca"><span class="sr">Buscar movimentação</span><input id="cBusca" class="pop-input" type="search" placeholder="Buscar" autocomplete="off"></label>
+        <select id="cConta" class="pop-input" aria-label="Conta" hidden></select>
+        <label class="chk" title="Os pagamentos de fatura já aparecem nos cartões; contá-los aqui duplicaria o gasto."><input id="cFat" type="checkbox"> Contar pagamentos de fatura nos totais</label>
+      </div>
+
+      <p class="aviso" id="cAviso" hidden></p>
+      <div id="cLista" role="list"><p class="vazio">Carregando…</p></div>
+    </main>
+
+    <aside class="resumo" aria-label="Resumo do período">
+      <section class="kpis conta" id="cKpis" aria-label="Indicadores"></section>
+      <section class="bloco" aria-labelledby="t-c-rotulos">
+        <h2 class="tit" id="t-c-rotulos">Saídas por rótulo</h2>
+        <div id="cRotulos"></div>
+      </section>
+      <section class="bloco" aria-labelledby="t-c-barras">
+        <h2 class="tit" id="t-c-barras">Entradas e saídas por período</h2>
+        <div id="cBarras"></div>
+      </section>
+      <section class="bloco" aria-labelledby="t-c-saldos">
+        <h2 class="tit" id="t-c-saldos">Saldo nas contas</h2>
+        <div id="cSaldos"></div>
       </section>
     </aside>
 
@@ -79,8 +148,32 @@
     </div>
   </dialog>
 
+
+  <dialog id="cSync" class="dlg" aria-labelledby="t-c-sync">
+    <header class="dlg-topo">
+      <h2 id="t-c-sync">Sincronizar conta</h2>
+      <button class="ib" id="cSyncFechar" type="button" aria-label="Fechar"></button>
+    </header>
+    <div class="dlg-corpo">
+      <label class="imp-periodo">
+        <span>Buscar movimentações</span>
+        <select id="cSyncDias" class="pop-input">
+          <option value="">Desde a última sincronização</option>
+          <option value="30">Últimos 30 dias</option>
+          <option value="90">Últimos 90 dias</option>
+          <option value="180">Últimos 180 dias</option>
+          <option value="365">Últimos 365 dias</option>
+        </select>
+      </label>
+      <p class="imp-nota">Traz as movimentações das contas dos bancos conectados e grava na aba da planilha só as que ainda não estão lá. Depois, procura o pagamento das faturas dos cartões.</p>
+      <div class="imp-botoes"><button class="btn" id="cSyncGo" type="button">Sincronizar</button></div>
+      <div id="cSyncRes" class="imp-lista" aria-live="polite"></div>
+    </div>
+  </dialog>
+
   <div id="tip" class="tip" role="tooltip" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="app.js"></script>
+  <script src="conta.js"></script>
 </body>
 </html>

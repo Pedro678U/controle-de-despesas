@@ -351,3 +351,89 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
   .imp-lin { grid-template-columns: minmax(0, 1fr) 88px; }
   .imp-lin .rest { display: none; }
 }
+
+/* ───────── Abas (Cartões / Conta) ───────── */
+:root { --entrada: #1a7f45; --saida: #b42318; --alerta: #b54708; }
+
+.abas { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: #f3f4f6; flex: none; }
+.aba { height: 30px; padding: 0 14px; border-radius: 7px; font-size: 13px; font-weight: 500; color: var(--muted); transition: background .12s, color .12s; }
+.aba:hover { color: var(--ink); }
+.aba[aria-current="page"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(20, 20, 20, .08); }
+
+/* ───────── Conta: entradas em verde, saídas em vermelho (só na fonte do valor) ───────── */
+.valor.ent, .num.ent, .dia-liq.ent { color: var(--entrada); }
+.valor.sai, .num.sai, .dia-liq.sai, .saldo-val.sai { color: var(--saida); }
+.sin { margin-right: 1px; }
+.num .sin { font-size: .8em; }
+
+.filtros { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 10px 12px; }
+.seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 9px; background: #f3f4f6; }
+.seg button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(20, 20, 20, .08); }
+.busca { flex: 1 1 140px; max-width: 240px; }
+.filtros .pop-input { height: 32px; }
+.filtros select.pop-input { width: auto; max-width: 220px; }
+.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+
+.dia { display: flex; justify-content: space-between; align-items: baseline; padding: 16px 10px 5px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.dia-liq { font-variant-numeric: tabular-nums; }
+.dia-liq .cur { color: var(--faint); font-weight: 400; font-size: .86em; margin-right: 4px; }
+
+.linha.esmaecida .txt, .linha.esmaecida .valor { opacity: .5; }
+.chip.fixo { cursor: default; }
+.chip.fatura { display: inline-flex; align-items: center; gap: 4px; background: var(--azul); }
+.chip.fatura:hover { background: var(--azul); }
+.chip.fatura svg { width: 12px; height: 12px; }
+.chip.neutra { background: #eef0f3; color: var(--muted); }
+.chip.neutra:hover { background: #eef0f3; }
+.vazio-conta { display: grid; justify-items: start; gap: 6px; padding-bottom: 20px; }
+.vazio-conta .vazio { padding-bottom: 6px; }
+.vazio-conta .vazio + .vazio { padding-top: 0; }
+.vazio-conta .btn { margin-left: 10px; }
+
+.kpis.conta { grid-template-columns: 1fr 1fr; row-gap: 22px; }
+.kpis.conta .kpi, .kpis.conta .kpi + .kpi { padding-left: 0; border-left: 0; }
+.kpis.conta .kpi.largo { grid-column: 1 / -1; }
+.kpis.conta .kpi:nth-child(3) { padding-left: 24px; border-left: 1px solid var(--line); }
+.num.peq { font-size: 21px; }
+
+.ponto-leg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 4px 0 0; vertical-align: 0; }
+.ponto-leg + * { margin-left: 0; }
+.nota-barras .ponto-leg:not(:first-child) { margin-left: 10px; }
+
+.saldos { display: grid; gap: 2px; }
+.saldo-lin { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: center; min-height: 34px; font-size: 13px; }
+.saldo-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.saldo-val { font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.saldo-val .cur { color: var(--faint); font-weight: 400; font-size: .86em; margin-right: 4px; }
+.saldo-lin.total { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; font-weight: 600; }
+
+/* ───────── Cartões: faturas do período com o pagamento identificado na conta ───────── */
+.fat { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.fat:last-child { border-bottom: 0; }
+.fat-txt { display: grid; min-width: 0; }
+.fat-txt strong { font-weight: 500; }
+.fat-txt span { font-size: 12px; color: var(--muted); }
+.fat-dir { display: grid; justify-items: end; gap: 1px; }
+.fat-val { font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fat-st { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.fat-st svg { width: 13px; height: 13px; stroke-width: 2.2; }
+.fat-st.ok { color: var(--entrada); font-weight: 500; }
+.fat-st.alerta { color: var(--alerta); }
+
+.imp-nota { font-size: 12.5px; color: var(--muted); }
+
+@media (max-width: 700px) {
+  .topo { flex-wrap: wrap; }
+  .abas { order: 3; flex: 1 0 100%; }
+  .aba { flex: 1; }
+}
+@media (max-width: 560px) {
+  .filtros { padding: 4px 6px 10px; }
+  .busca { max-width: none; flex-basis: 100%; }
+  .conta-linha .rest { display: none; }
+  .conta-linha { grid-template-columns: minmax(0, 1fr) var(--col-valor) var(--col-inst); }
+  .kpis.conta { gap: 18px 0; }
+  .kpis.conta .kpi:nth-child(3) { padding-left: 16px; }
+}
