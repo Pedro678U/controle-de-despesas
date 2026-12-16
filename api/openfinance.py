@@ -181,7 +181,7 @@ class Pluggy:
             if not proximo:
                 return saida
             r = self._get(f"/v2/transactions{proximo}")
-        raise PluggyErro("erro", "Transações demais para uma única fatura (parei por segurança).")
+        raise PluggyErro("erro", "Transações demais numa só consulta (parei por segurança). Use um período menor.")
 
 
 # ═════════════════════════════════════════════════════════════════════════════

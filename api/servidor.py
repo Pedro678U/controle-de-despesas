@@ -20,10 +20,13 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
+
+import movimentacoes as mov  # conta corrente (lógica pura, sem rede)
 
 BASE = Path(__file__).resolve().parent
 PAGINA = BASE.parent / "pages"  # só existe no uso local; no Render a página fica no Cloudflare Pages
@@ -294,7 +297,9 @@ def _ler_meta():
             dados = json.loads(ARQUIVO_META.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             dados = {}
+    extras = {k: v for k, v in dados.items() if k not in ("rotulos", "recorrentes")}  # faturas, saldos, neutras...
     return {
+        **extras,
         "rotulos": dict(dados.get("rotulos", {})),
         "recorrentes": list(dados.get("recorrentes", [])),
     }
@@ -352,6 +357,8 @@ def api_dados():
         linhas=linhas,
         rotulos=meta["rotulos"],
         recorrentes=meta["recorrentes"],
+        faturas=list((meta.get("faturas") or {}).values()),  # pagamento identificado na conta (aba Conta)
+        conta_desde=meta.get("conta_desde"),
         atualizado_em=datetime.now().isoformat(timespec="seconds"),
         importacao=_info_importacao(),
     )
@@ -771,6 +778,18 @@ def _resultado_fatura(of, motor, banco, conta, fatura, transacoes):
     }
 
 
+def _item_com_problema(item, banco, titulo):
+    """Resposta de erro se a conexão do banco no MeuPluggy não está utilizável (autorização vencida, login); senão None."""
+    codigo = (item.get("error") or {}).get("code")
+    if codigo == "USER_AUTHORIZATION_EXPIRED":
+        return {"status": "consentimento_expirado", "banco": banco, "titulo": titulo,
+                "mensagem": "A autorização do MeuPluggy venceu (dura 1 ano). Renove no Dashboard da Pluggy: Demo → Connect Account → MeuPluggy."}
+    if item.get("status") == "LOGIN_ERROR":
+        return {"status": "erro", "banco": banco, "titulo": titulo,
+                "mensagem": f"A conexão deste banco no MeuPluggy está com erro ({codigo or 'sem código'}). Reconecte-o em meu.pluggy.ai."}
+    return None
+
+
 def _of_item(of, motor, pluggy, rotulo, item_id, periodo):
     banco = of.banco_do_rotulo(motor, rotulo)
     if banco is None:
@@ -778,13 +797,9 @@ def _of_item(of, motor, pluggy, rotulo, item_id, periodo):
                  "mensagem": "Dê o nome do banco ao item em PLUGGY_ITEM_IDS (ex.: itau=<itemId>)."}]
     titulo = f"{banco} · Open Finance"
     item = pluggy.item(item_id)
-    codigo = (item.get("error") or {}).get("code")
-    if codigo == "USER_AUTHORIZATION_EXPIRED":
-        return [{"status": "consentimento_expirado", "banco": banco, "titulo": titulo,
-                 "mensagem": "A autorização do MeuPluggy venceu (dura 1 ano). Renove no Dashboard da Pluggy: Demo → Connect Account → MeuPluggy."}]
-    if item.get("status") == "LOGIN_ERROR":
-        return [{"status": "erro", "banco": banco, "titulo": titulo,
-                 "mensagem": f"A conexão deste banco no MeuPluggy está com erro ({codigo or 'sem código'}). Reconecte-o em meu.pluggy.ai."}]
+    problema = _item_com_problema(item, banco, titulo)
+    if problema:
+        return [problema]
     cartoes = [c for c in pluggy.contas(item_id) if c.get("type") == "CREDIT" and c.get("subtype") in (None, "CREDIT_CARD")]
     if not cartoes:
         return [{"status": "sem_fatura", "banco": banco, "titulo": titulo, "mensagem": "Nenhum cartão de crédito neste item."}]
@@ -824,6 +839,286 @@ def api_of_faturas():
             return _erro_pluggy(e)
         _cache_of.update(chave=periodo, quando=time.time(), dados=resultados)
     return jsonify(resultados=resultados)
+
+
+# ───────────────────────── Conta corrente (Open Finance → aba "Conta") ─────────────────────────
+# Movimentações da conta bancária. A página lê a aba "Conta" da planilha (/api/conta/dados). A sincronização
+# (/api/conta/sincronizar, sempre a pedido) busca na Pluggy, acrescenta à aba só o que ainda não está lá (pelo ID)
+# e, em seguida, liga cada fatura de cartão à saída de mesmo valor na conta (conciliação), guardando o resultado
+# nos metadados (R2). Nada disso mexe na aba "BD" das faturas.
+ABA_CONTA = os.getenv("ABA_CONTA", "Conta")
+
+
+def _inteiro_env(nome, padrao):
+    try:
+        return int(os.getenv(nome) or padrao)
+    except ValueError:  # vazio ou inválido: usa o padrão em vez de impedir o servidor de iniciar
+        return padrao
+
+
+CONTA_DIAS_INICIAIS = _inteiro_env("CONTA_DIAS_INICIAIS", 90)   # primeira sincronização (aba vazia)
+CONCILIA_DEPOIS = _inteiro_env("CONCILIA_DIAS_DEPOIS", 20)      # pagamento até N dias depois do vencimento
+CONCILIA_ANTES = _inteiro_env("CONCILIA_DIAS_ANTES", 10)        # e até N dias antes (quem paga adiantado)
+SOBREPOSICAO_DIAS = 7   # a sincronização incremental volta alguns dias: pega o que o banco lançou com atraso
+_cache_conta = {"quando": 0.0, "linhas": None}
+_trava_cache_conta = threading.Lock()
+_trava_sync = threading.Lock()
+
+
+def _sem_formatar():
+    try:
+        from gspread.utils import ValueRenderOption
+
+        return ValueRenderOption.unformatted
+    except ImportError:  # versões antigas do gspread aceitam o texto direto
+        return "UNFORMATTED_VALUE"
+
+
+def _tabela_conta():
+    """Linhas da aba "Conta". Vazio se a aba ainda não existe (ela é criada na primeira sincronização)."""
+    if PLANILHA_LOCAL:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(PLANILHA_LOCAL, data_only=True)
+        if ABA_CONTA not in wb.sheetnames:
+            return []
+        return [["" if c is None else c for c in linha] for linha in wb[ABA_CONTA].iter_rows(values_only=True)]
+    import gspread
+    from gspread.exceptions import WorksheetNotFound
+
+    try:
+        aba = gspread.service_account(filename=ARQUIVO_CREDENCIAIS).open_by_key(PLANILHA_ID).worksheet(ABA_CONTA)
+    except WorksheetNotFound:
+        return []
+    return aba.get_all_values(value_render_option=_sem_formatar())
+
+
+def carregar_conta(forcar=False):
+    with _trava_cache_conta:
+        if not forcar and _cache_conta["linhas"] is not None and time.time() - _cache_conta["quando"] < CACHE_SEGUNDOS:
+            return _cache_conta["linhas"]
+        _cache_conta["linhas"] = mov.interpretar(_tabela_conta())
+        _cache_conta["quando"] = time.time()
+        return _cache_conta["linhas"]
+
+
+def _anexar_conta(linhas):
+    """Acrescenta as linhas ao fim da aba "Conta" (criada, com cabeçalho, se não existir). RAW: texto fica texto."""
+    if PLANILHA_LOCAL:  # teste sem o Google: grava no .xlsx
+        import openpyxl
+
+        wb = openpyxl.load_workbook(PLANILHA_LOCAL)
+        nova = ABA_CONTA not in wb.sheetnames
+        ws = wb.create_sheet(ABA_CONTA) if nova else wb[ABA_CONTA]
+        if nova:
+            ws.append(mov.COLUNAS)
+        for linha in linhas:
+            ws.append(linha)
+            for celula in ws[ws.max_row]:
+                if isinstance(celula.value, str) and celula.value.startswith("="):
+                    celula.data_type = "s"  # descrição que começa com "=" fica como texto, nunca como fórmula
+        wb.save(PLANILHA_LOCAL)
+    else:
+        import gspread
+        from gspread.exceptions import WorksheetNotFound
+
+        planilha = gspread.service_account(filename=ARQUIVO_CREDENCIAIS).open_by_key(PLANILHA_ID)
+        try:
+            aba = planilha.worksheet(ABA_CONTA)
+        except WorksheetNotFound:
+            aba = planilha.add_worksheet(title=ABA_CONTA, rows=1000, cols=len(mov.COLUNAS))
+            aba.append_row(mov.COLUNAS, value_input_option="RAW")
+        aba.append_rows(linhas, value_input_option="RAW", table_range="A1")
+    with _trava_cache_conta:
+        _cache_conta["linhas"] = None  # o painel relê a aba na próxima chamada
+
+
+def _json_movimento(m):
+    return {"id": m["id"], "data": m["data"], "banco": m["banco"], "conta": m["conta"], "nome": m["nome"],
+            "valor": m["centavos"] / 100, "forma": m["forma"]}
+
+
+@app.get("/api/conta/dados")
+def api_conta_dados():
+    try:
+        movimentos = carregar_conta(forcar=request.args.get("forcar") == "1")
+    except FileNotFoundError:
+        return jsonify(erro="arquivo_credenciais", detalhe="Arquivo de credenciais não encontrado no servidor."), 500
+    except Exception as e:
+        return jsonify(erro="leitura", detalhe=f"{type(e).__name__}: {e}"), 502
+    try:
+        meta = _ler_meta()
+    except Exception as e:
+        return _falha_meta(e)
+    return jsonify(
+        movimentos=[_json_movimento(m) for m in movimentos],
+        rotulos=meta["rotulos"],
+        neutras=meta.get("neutras") or [],
+        saldos=list((meta.get("saldos") or {}).values()),
+        faturas=list((meta.get("faturas") or {}).values()),
+        conta_desde=meta.get("conta_desde"),
+        atualizado_em=datetime.now().isoformat(timespec="seconds"),
+        openfinance=_info_openfinance(),
+    )
+
+
+@app.post("/api/conta/neutra")
+def api_conta_neutra():
+    """Marca uma movimentação como neutra (ex.: transferência entre contas suas): ela não entra nos totais."""
+    corpo = request.get_json(silent=True) or {}
+    chave, ligado = corpo.get("id"), bool(corpo.get("neutra"))
+    if not _chave_valida(chave):
+        return jsonify(erro="requisição inválida"), 400
+    try:
+        with _trava_meta:
+            meta = _ler_meta()
+            atuais = set(meta.get("neutras") or [])
+            (atuais.add if ligado else atuais.discard)(chave)
+            meta["neutras"] = sorted(atuais)
+            _salvar_meta(meta)
+    except Exception as e:
+        return _falha_meta(e)
+    return jsonify(neutras=meta["neutras"])
+
+
+def _consultar_bancos(of, pluggy, de, ate):
+    """Pergunta à Pluggy, banco a banco: movimentações das contas, saldos e faturas dos cartões.
+    Devolve (movimentações, saldos por conta, faturas por id, relatório por banco)."""
+    lidos, saldos, faturas, relatorio = [], {}, {}, []
+    agora = datetime.now().isoformat(timespec="seconds")
+    for rotulo, item_id in of.itens_configurados():
+        banco = of.banco_do_rotulo(_faturas(), rotulo)
+        titulo = f"{banco or rotulo or 'Item'} · Open Finance"
+        if banco is None:
+            relatorio.append({"status": "erro", "banco": None, "titulo": titulo,
+                              "mensagem": "Dê o nome do banco ao item em PLUGGY_ITEM_IDS (ex.: itau=<itemId>)."})
+            continue
+        try:
+            item = pluggy.item(item_id)
+            problema = _item_com_problema(item, banco, titulo)
+            if problema:
+                relatorio.append(problema)
+                continue
+            contas = pluggy.contas(item_id)
+            bancarias = [c for c in contas if c.get("type") == "BANK"]
+            cartoes = [c for c in contas if c.get("type") == "CREDIT" and c.get("subtype") in (None, "CREDIT_CARD")]
+            lidas = 0
+            for c in bancarias:
+                nome = c.get("name") or "Conta"
+                if c.get("balance") is not None:
+                    saldos[str(c["id"])] = {"banco": banco, "conta": nome, "saldo_centavos": mov.centavos(c["balance"]), "em": agora}
+                for t in pluggy.transacoes(c["id"], de, ate):
+                    m = mov.movimento(t, banco, nome)
+                    if m:
+                        lidos.append(m)
+                        lidas += 1
+            for c in cartoes:
+                for f in pluggy.faturas(c["id"]):
+                    if not f.get("id") or f.get("totalAmount") is None:
+                        continue
+                    try:
+                        venc, total = of.data_iso(f["dueDate"]), of.centavos(f["totalAmount"])
+                    except (KeyError, ValueError, TypeError, ArithmeticError):
+                        continue
+                    faturas[str(f["id"])] = {"id": str(f["id"]), "banco": banco, "periodo": mov.periodo_da_fatura(venc),
+                                             "vencimento": venc.isoformat(), "total_centavos": total}
+            relatorio.append({"status": "ok" if bancarias else "sem_conta", "banco": banco, "titulo": titulo,
+                              "contas": len(bancarias), "lidas": lidas,
+                              "mensagem": None if bancarias else "Nenhuma conta bancária neste item."})
+        except of.PluggyErro as e:
+            relatorio.append({"status": "erro", "banco": banco, "titulo": titulo, "mensagem": e.mensagem})
+            if e.codigo in ("limite", "auth", "config"):  # as próximas consultas também falhariam
+                break
+    return lidos, saldos, faturas, relatorio
+
+
+def _atualizar_conciliacao(todos, saldos, vistas):
+    """Guarda saldos e faturas nos metadados e liga as faturas ainda sem pagamento às saídas de mesmo valor.
+    Devolve quantas faturas foram ligadas agora."""
+    with _trava_meta:
+        meta = _ler_meta()
+        guardadas = meta.get("faturas") or {}
+        for fid, f in vistas.items():
+            guardadas[fid] = {**f, "pago": (guardadas.get(fid) or {}).get("pago")}  # o pagamento já achado não se perde
+        corte = (date.today() - timedelta(days=800)).isoformat()
+        guardadas = {k: v for k, v in guardadas.items() if v.get("vencimento", "") >= corte}  # não deixa crescer sem fim
+        usados = {f["pago"]["mov_id"] for f in guardadas.values() if f.get("pago")}
+        neutras = set(meta.get("neutras") or [])
+        desde = min((m["data"] for m in todos), default=None)
+        achados = mov.conciliar([f for f in guardadas.values() if not f.get("pago")], todos, usados | neutras,
+                                CONCILIA_ANTES, CONCILIA_DEPOIS)
+        for fid, m in achados.items():
+            guardadas[fid]["pago"] = {"mov_id": m["id"], "data": m["data"], "centavos": -m["centavos"],
+                                      "banco": m["banco"], "conta": m["conta"]}
+        for f in guardadas.values():  # a aba cobre a janela desta fatura? Se não, "sem pagamento" não quer dizer nada
+            ini = (date.fromisoformat(f["vencimento"]) - timedelta(days=CONCILIA_ANTES)).isoformat()
+            f["cobertura"] = desde is not None and ini >= desde
+        meta["faturas"] = guardadas
+        meta["saldos"] = {**(meta.get("saldos") or {}), **saldos}
+        meta["conta_desde"] = desde
+        _salvar_meta(meta)
+    return len(achados)
+
+
+@app.post("/api/conta/sincronizar")
+def api_conta_sincronizar():
+    """Busca as movimentações na Pluggy, grava na aba "Conta" só as novas e concilia as faturas dos cartões.
+    Corpo opcional: {"dias": N} (1 a 365). Sem ele: desde a última sincronização (ou 90 dias, se a aba está vazia)."""
+    of, motor, pluggy, erro = _of_ou_erro()
+    if erro:
+        return erro
+    corpo = request.get_json(silent=True) or {}
+    dias = corpo.get("dias")
+    if dias is not None and (isinstance(dias, bool) or not isinstance(dias, int) or not 1 <= dias <= 365):
+        return jsonify(erro="requisicao_invalida", detalhe="Informe de 1 a 365 dias."), 400
+    if not _trava_sync.acquire(blocking=False):
+        return jsonify(erro="ocupado", detalhe="Já há uma sincronização em andamento."), 409
+    try:
+        try:
+            existentes = carregar_conta(forcar=True)
+        except Exception as e:
+            return jsonify(erro="leitura", detalhe=f"{type(e).__name__}: {e}"), 502
+        hoje = date.today()
+        if dias:
+            de = hoje - timedelta(days=dias)
+        elif existentes:
+            de = date.fromisoformat(max(m["data"] for m in existentes)) - timedelta(days=SOBREPOSICAO_DIAS)
+        else:
+            de = hoje - timedelta(days=CONTA_DIAS_INICIAIS)
+
+        lidos, saldos, vistas, relatorio = _consultar_bancos(of, pluggy, de, hoje)
+        if not any(r["status"] in ("ok", "sem_conta") for r in relatorio):  # nenhum banco respondeu
+            motivo = relatorio[0]["mensagem"] if relatorio else "Nenhum banco configurado em PLUGGY_ITEM_IDS."
+            return jsonify(erro="openfinance", detalhe=motivo, resultados=relatorio), 502
+
+        ids = {m["id"] for m in existentes}
+        novas = []
+        for m in sorted(lidos, key=lambda x: (x["data"], x["id"])):
+            if m["id"] not in ids:
+                ids.add(m["id"])
+                novas.append(m)
+        if novas:
+            try:
+                with _trava_gravacao:
+                    _anexar_conta([mov.linha(m) for m in novas])
+            except Exception as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                dica = " Compartilhe a planilha com o e-mail da conta de serviço como Editor." if status in (403, 404) else ""
+                return jsonify(erro="gravacao", detalhe=f"Não foi possível gravar na planilha ({type(e).__name__}).{dica}"), 502
+
+        conciliadas, aviso = 0, None
+        try:
+            conciliadas = _atualizar_conciliacao(existentes + novas, saldos, vistas)
+        except Exception as e:
+            app.logger.exception("falha ao conciliar faturas")
+            aviso = f"As movimentações foram gravadas, mas não consegui conciliar as faturas ({type(e).__name__})."
+        por_banco = Counter(m["banco"] for m in novas)
+        for r in relatorio:
+            r["novas"] = por_banco.get(r.get("banco"), 0)
+        return jsonify(novas=len(novas), lidas=len(lidos), conciliadas=conciliadas, resultados=relatorio, aviso=aviso,
+                       de=de.isoformat(), ate=hoje.isoformat())
+    finally:
+        _trava_sync.release()
 
 
 if __name__ == "__main__":
