@@ -860,6 +860,27 @@ CONTA_DIAS_INICIAIS = _inteiro_env("CONTA_DIAS_INICIAIS", 90)   # primeira sincr
 CONCILIA_DEPOIS = _inteiro_env("CONCILIA_DIAS_DEPOIS", 20)      # pagamento até N dias depois do vencimento
 CONCILIA_ANTES = _inteiro_env("CONCILIA_DIAS_ANTES", 10)        # e até N dias antes (quem paga adiantado)
 SOBREPOSICAO_DIAS = 7   # a sincronização incremental volta alguns dias: pega o que o banco lançou com atraso
+
+
+def _ler_nomes():
+    """Nomes do dono das contas, para reconhecer transferências entre as próprias contas (podem ser vários, p.ex. com e sem
+    abreviações). Duas fontes que se somam: variável de ambiente CONTA_MEUS_NOMES e Secret File do Render com o mesmo nome
+    (/etc/secrets/CONTA_MEUS_NOMES). Um nome por linha ou separados por ";"."""
+    textos = [os.getenv("CONTA_MEUS_NOMES", "")]
+    try:
+        textos.append(Path(os.getenv("CONTA_MEUS_NOMES_ARQUIVO") or "/etc/secrets/CONTA_MEUS_NOMES").read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError):
+        pass
+    nomes = []
+    for texto in textos:
+        for parte in re.split(r"[;\r\n]+", texto):
+            parte = parte.strip()
+            if parte and parte not in nomes:
+                nomes.append(parte)
+    return nomes
+
+
+MEUS_NOMES = _ler_nomes()
 _cache_conta = {"quando": 0.0, "linhas": None}
 _trava_cache_conta = threading.Lock()
 _trava_sync = threading.Lock()
@@ -950,10 +971,14 @@ def api_conta_dados():
         meta = _ler_meta()
     except Exception as e:
         return _falha_meta(e)
+    auto = mov.neutras_automaticas(movimentos, MEUS_NOMES)   # transferências entre as próprias contas
     return jsonify(
-        movimentos=[_json_movimento(m) for m in movimentos],
+        movimentos=[{**_json_movimento(m), "auto_neutra": auto.get(m["id"])} for m in movimentos],
+        motivos_neutra=mov.MOTIVOS_NEUTRA,
+        nomes_configurados=bool(MEUS_NOMES),
         rotulos=meta["rotulos"],
         neutras=meta.get("neutras") or [],
+        contadas=meta.get("contadas") or [],
         saldos=list((meta.get("saldos") or {}).values()),
         faturas=list((meta.get("faturas") or {}).values()),
         conta_desde=meta.get("conta_desde"),
@@ -964,7 +989,8 @@ def api_conta_dados():
 
 @app.post("/api/conta/neutra")
 def api_conta_neutra():
-    """Marca uma movimentação como neutra (ex.: transferência entre contas suas): ela não entra nos totais."""
+    """Neutra = não entra nos totais. Transferências entre contas suas já nascem neutras (automático); aqui a pessoa
+    corrige: `neutra: true` força neutra, `neutra: false` força a contar (mesmo que o automático a tenha neutralizado)."""
     corpo = request.get_json(silent=True) or {}
     chave, ligado = corpo.get("id"), bool(corpo.get("neutra"))
     if not _chave_valida(chave):
@@ -972,13 +998,16 @@ def api_conta_neutra():
     try:
         with _trava_meta:
             meta = _ler_meta()
-            atuais = set(meta.get("neutras") or [])
-            (atuais.add if ligado else atuais.discard)(chave)
-            meta["neutras"] = sorted(atuais)
+            neutras, contadas = set(meta.get("neutras") or []), set(meta.get("contadas") or [])
+            if ligado:
+                neutras.add(chave); contadas.discard(chave)
+            else:
+                neutras.discard(chave); contadas.add(chave)
+            meta["neutras"], meta["contadas"] = sorted(neutras), sorted(contadas)
             _salvar_meta(meta)
     except Exception as e:
         return _falha_meta(e)
-    return jsonify(neutras=meta["neutras"])
+    return jsonify(neutras=meta["neutras"], contadas=meta["contadas"])
 
 
 def _consultar_bancos(of, pluggy, de, ate):
@@ -1043,7 +1072,10 @@ def _atualizar_conciliacao(todos, saldos, vistas):
         corte = (date.today() - timedelta(days=800)).isoformat()
         guardadas = {k: v for k, v in guardadas.items() if v.get("vencimento", "") >= corte}  # não deixa crescer sem fim
         usados = {f["pago"]["mov_id"] for f in guardadas.values() if f.get("pago")}
-        neutras = set(meta.get("neutras") or [])
+        contadas = set(meta.get("contadas") or [])
+        # neutras (à mão ou automáticas) nunca pagam fatura: um Pix entre contas suas, de valor igual ao da fatura, é só o
+        # dinheiro sendo levado para a conta de onde a fatura será paga
+        neutras = set(meta.get("neutras") or []) | {i for i in mov.neutras_automaticas(todos, MEUS_NOMES) if i not in contadas}
         desde = min((m["data"] for m in todos), default=None)
         achados = mov.conciliar([f for f in guardadas.values() if not f.get("pago")], todos, usados | neutras,
                                 CONCILIA_ANTES, CONCILIA_DEPOIS)

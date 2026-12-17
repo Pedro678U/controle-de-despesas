@@ -152,3 +152,69 @@ def conciliar(faturas, movimentos, ignorar, antes, depois):
             usados.add(melhor["id"])
             achados[f["id"]] = melhor
     return achados
+
+
+# ───────────── Transferências entre as próprias contas (neutras por padrão) ─────────────
+FORMAS_TRANSFERENCIA = {"Pix", "TED", "DOC", "Transferência"}
+MOTIVOS_NEUTRA = {
+    "titular": "Transferência entre suas contas (o seu nome aparece na descrição)",
+    "par": "Par de transferências entre suas contas (mesmo valor, sinais opostos, no mesmo dia)",
+}
+
+
+def _palavras(txt):
+    return re.findall(r"[a-z0-9]+", _sem_acento(txt))
+
+
+def contem_nome(descricao, nome):
+    """O nome (lista de palavras, ex.: ['maria','souza','lima']) aparece na descrição? Aceita, no meio do nome,
+    a inicial no lugar da palavra ('MARIA S LIMA') e o nome cortado pelo banco no fim ('MARIA SOUZA 20/09'):
+    o corte só vale com 3+ palavras do nome e se a palavra seguinte não for outro nome (data, número ou fim do texto)."""
+    d, n = _palavras(descricao), nome
+    for i, w in enumerate(d):
+        if w != n[0]:
+            continue
+        pos, casadas = i, 0
+        for k, t in enumerate(n):
+            if pos >= len(d):
+                break
+            palavra = d[pos]
+            if palavra == t or (0 < k < len(n) - 1 and len(palavra) == 1 and palavra == t[0]):
+                casadas += 1
+                pos += 1
+            else:
+                break
+        if casadas == len(n):
+            return True
+        if casadas >= 3 and casadas == len(n) - 1 and (pos >= len(d) or not d[pos][0].isalpha()):
+            return True
+    return False
+
+
+def neutras_automaticas(movimentos, nomes, dias=1):
+    """Movimentações que são transferência entre contas suas. Devolve {id: "titular" | "par"}.
+    • titular: o nome do dono (`nomes`: ["MARIA SOUZA LIMA", ...]) aparece na descrição. Pega também o dinheiro que veio de/foi
+      para uma conta sua que NÃO está conectada (aí não existe a outra ponta para formar par);
+    • par: entre Pix/TED/DOC/Transferência, uma entrada e uma saída de mesmo valor, em contas diferentes, com até `dias`
+      de diferença, e só se cada uma tiver UMA única parceira possível (na dúvida, não neutraliza)."""
+    achados = {}
+    nomes_p = [p for p in (_palavras(n) for n in nomes or []) if len(p) >= 2]
+    for m in movimentos:
+        if any(contem_nome(m["nome"], p) for p in nomes_p):
+            achados[m["id"]] = "titular"
+    cands = [m for m in movimentos if m["forma"] in FORMAS_TRANSFERENCIA]
+    por_valor = {}
+    for m in cands:
+        por_valor.setdefault(abs(m["centavos"]), []).append(m)
+    dia = {m["id"]: date.fromisoformat(m["data"]) for m in cands}
+    parceiras = {}
+    for a in cands:
+        parceiras[a["id"]] = [b["id"] for b in por_valor[abs(a["centavos"])]
+                              if b["centavos"] == -a["centavos"] and (b["banco"], b["conta"]) != (a["banco"], a["conta"])
+                              and abs((dia[b["id"]] - dia[a["id"]]).days) <= dias]
+    for a in cands:
+        p = parceiras[a["id"]]
+        if len(p) == 1 and parceiras[p[0]] == [a["id"]]:
+            achados.setdefault(a["id"], "par")
+            achados.setdefault(p[0], "par")
+    return achados
