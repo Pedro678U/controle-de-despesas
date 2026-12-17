@@ -4,6 +4,9 @@
   if (!P) return;   // app.js não carregou: nada a fazer
   const { $, esc, norm, moeda, moedaTxt, pct, nomePeriodo, periodoCurto, indiceMes, somaMeses, ICONE, svgI, logo, corDe, ordemCor, tipHTML, API, Token, toast, msgFalhaSalvar, state: base, dataBR, diaMes, hojeISO } = P;
   const nfCompacto = new Intl.NumberFormat('pt-BR', { notation: 'compact', maximumFractionDigits: 1 });
+  const I = window.Indicadores;
+  const { setaHTML, fmtPct, leit } = P;
+  P.carregarConta = () => { if (!S.carregado) carregar(false, true); };   // carga de fundo: a renda média alimenta os cartões
 
   const ICO = {
     nuvem: svgI('<path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/>'),
@@ -16,14 +19,14 @@
 
   /* ───────────── Estado ───────────── */
   const S = {
-    movs: [], neutras: new Set(), saldos: [], faturas: [], desde: null,
+    movs: [], neutras: new Set(), contadas: new Set(), motivos: {}, nomesOk: false, saldos: [], faturas: [], desde: null,
     periodos: [], sel: null, padrao: null,
-    tipo: 'todas', busca: '', conta: '', contarFaturas: false,
+    tipo: 'todas', busca: '', conta: '',
     carregado: false, carregando: false, ativo: false, lista: [], openfinance: null,
   };
 
   /* ───────────── Carga ───────────── */
-  async function carregar(forcar = false) {
+  async function carregar(forcar = false, silencioso = false) {
     if (S.carregando) return;
     S.carregando = true;
     const btn = $('#cBtnAtualizar');
@@ -32,10 +35,13 @@
       const d = await API.buscar(`/api/conta/dados${forcar ? '?forcar=1' : ''}`);
       aplicar(d);
       S.carregado = true;
+      preparar();
+      publicar();
       render();
       if (forcar) toast('Movimentações atualizadas');
     } catch (e) {
-      if (e.codigo === 'nao_autorizado') { Token.limpar(); mostrar('cartoes'); toast('Acesso expirado. Informe o token de novo.'); }
+      if (silencioso) { /* carga de fundo: a tela da conta mostra o erro quando for aberta */ }
+      else if (e.codigo === 'nao_autorizado') { Token.limpar(); mostrar('cartoes'); toast('Acesso expirado. Informe o token de novo.'); }
       else if (!S.carregado) mostrarErro(e);
       else toast(e.message);
     } finally {
@@ -47,6 +53,9 @@
   function aplicar(d) {
     S.movs = d.movimentos.map((m) => ({ ...m, periodo: m.data.slice(0, 7), chaveNome: norm(m.nome) }));
     S.neutras = new Set(d.neutras || []);
+    S.contadas = new Set(d.contadas || []);
+    S.motivos = d.motivos_neutra || {};
+    S.nomesOk = Boolean(d.nomes_configurados);
     S.saldos = d.saldos || [];
     S.faturas = d.faturas || [];
     S.desde = d.conta_desde || null;
@@ -71,13 +80,14 @@
   function preparar() {
     const pg = pagamentos();
     for (const m of S.movs) {
-      m.neutra = S.neutras.has(m.id);
+      m.auto = m.auto_neutra || null;
+      m.neutra = S.neutras.has(m.id) || (Boolean(m.auto) && !S.contadas.has(m.id));
       m.fatura = pg.get(m.id) || null;
       m.rotulo = base.rotulos[m.chaveNome] || null;
       m.conta_ = `${m.banco}|${m.conta}`;
     }
   }
-  const conta = (m) => !m.neutra && (S.contarFaturas || !m.fatura);   // entra nos totais e gráficos?
+  const conta = (m) => !m.neutra;   // entra nos totais e gráficos? (pagamento de fatura sempre entra; neutras não)
 
   function doPeriodo(id) { return S.movs.filter((m) => m.periodo === id); }
 
@@ -103,6 +113,7 @@
     renderFiltros();
     renderLista();
     renderKpis();
+    renderLeituras();
     renderRotulos();
     renderBarras();
     renderSaldos();
@@ -130,13 +141,15 @@
     }
   }
 
+  const autoAtiva = (m) => Boolean(m.auto) && !S.neutras.has(m.id);   // neutra só por ser transferência entre contas suas
+  const brl = (v) => `${v < 0 ? '−' : ''}${moedaTxt(Math.abs(v))}`;
   const valorHTML = (v) => `${v < 0 ? '<span class="sin">−</span>' : ''}${moeda(Math.abs(v))}`;
 
   function linhaHTML(m) {
     const cls = m.valor > 0 ? 'ent' : 'sai';
     const chips = [
       m.fatura ? `<span class="chip fixo fatura" title="Pagamento da fatura ${esc(m.fatura.banco)} com vencimento em ${dataBR(m.fatura.vencimento)}">${ICO.cartao}Fatura ${esc(m.fatura.banco)}</span>` : '',
-      m.neutra ? '<span class="chip fixo neutra" title="Não entra nos totais">neutra</span>' : '',
+      m.neutra ? `<span class="chip fixo neutra" title="${esc(autoAtiva(m) ? S.motivos[m.auto] || 'Transferência entre suas contas' : 'Marcada por você: não entra nos totais')}">${autoAtiva(m) ? 'entre suas contas' : 'neutra'}</span>` : '',
       m.rotulo ? `<button class="chip" type="button" data-acao="rotular" title="Editar rótulo">${esc(m.rotulo)}</button>` : '',
     ].join('');
     return `<div class="linha conta-linha${m.neutra ? ' esmaecida' : ''}" role="listitem" data-id="${esc(m.id)}">
@@ -145,7 +158,7 @@
         ${chips}
         <span class="acoes">
           ${m.rotulo ? '' : `<button class="ib" type="button" data-acao="rotular" aria-label="Definir rótulo de ${esc(m.nome)}" title="Definir rótulo">${ICONE.etiqueta}</button>`}
-          <button class="ib${m.neutra ? ' on' : ''}" type="button" data-acao="neutra" aria-pressed="${m.neutra}" aria-label="Neutra: ${esc(m.nome)}" title="${m.neutra ? 'Neutra (clique para voltar a contar)' : 'Marcar como neutra (ex.: transferência entre suas contas)'}">${ICO.neutra}</button>
+          <button class="ib${m.neutra ? ' on' : ''}" type="button" data-acao="neutra" aria-pressed="${m.neutra}" aria-label="Neutra: ${esc(m.nome)}" title="${m.neutra ? 'Neutra: não entra nos totais (clique para contar)' : 'Marcar como neutra (não entra nos totais)'}">${ICO.neutra}</button>
         </span>
       </div>
       <div class="valor ${cls}">${valorHTML(m.valor)}</div>
@@ -177,12 +190,11 @@
       return;
     }
     const doMes = doPeriodo(S.sel);
-    const pagas = doMes.filter((m) => m.fatura && !m.neutra);
-    if (pagas.length && !S.contarFaturas) {
-      const t = pagas.reduce((s, m) => s - m.valor, 0);
-      aviso.textContent = `Pagamentos de fatura (${moedaTxt(t)}) não entram nos totais: esse gasto já aparece nos cartões.`;
-      aviso.hidden = false;
-    }
+    const neutras = doMes.filter((m) => m.neutra);
+    const avisos = [];
+    if (neutras.length) avisos.push(`${neutras.length} ${neutras.length === 1 ? 'movimentação neutra' : 'movimentações neutras'} (transferências entre suas contas, por exemplo) ficaram fora dos totais.`);
+    if (!S.nomesOk) avisos.push('Para reconhecer também transferências de e para contas suas que não estão conectadas, defina CONTA_MEUS_NOMES no servidor.');
+    if (avisos.length) { aviso.textContent = avisos.join(' '); aviso.hidden = false; }
     const lista = filtrar(doMes).sort((a, b) => b.data.localeCompare(a.data) || a.valor - b.valor || a.nome.localeCompare(b.nome, 'pt-BR'));
     S.lista = lista;
     if (!lista.length) { el.innerHTML = `<p class="vazio">${doMes.length ? 'Nenhuma movimentação com esses filtros.' : 'Nenhuma movimentação neste período.'}</p>`; return; }
@@ -199,15 +211,112 @@
     el.innerHTML = html;
   }
 
+  /* ───────────── Indicadores: estatística e previsão ───────────── */
+  // Referência de toda seta: a MÉDIA DOS ATÉ 3 MESES COMPLETOS ANTERIORES. No mês em andamento, compara-se o acumulado até hoje
+  // com o acumulado dos meses de referência até o mesmo dia (mês parcial contra mês inteiro mostraria uma queda que não existe).
+  const mesHoje = () => hojeISO().slice(0, 7);
+  const round2 = (x) => Math.round(x * 100) / 100;
+  const corteDe = () => (S.sel === mesHoje() ? Number(hojeISO().slice(8, 10)) : null);
+  const ateCorte = (corte) => (m) => !corte || Number(m.data.slice(8, 10)) <= corte;
+
+  // O histórico da aba cobre o mês inteiro? (o primeiro mês sincronizado costuma vir pela metade)
+  function mesCompleto(p) {
+    if (p >= mesHoje()) return false;
+    if (!S.desde) return true;
+    const mesDesde = S.desde.slice(0, 7);
+    return p > mesDesde || (p === mesDesde && Number(S.desde.slice(8, 10)) <= 3);
+  }
+  const referencias = () => S.periodos.filter((p) => p < S.sel && mesCompleto(p)).slice(-3);
+  const somaP = (p, corte = null) => soma(filtrar(doPeriodo(p)).filter(ateCorte(corte)));
+  const completosAte = () => S.periodos.filter((p) => mesCompleto(p) && p <= S.sel);
+
+  // Renda média (3 últimos meses completos, sem neutras): alimenta o "peso na renda" da tela dos cartões.
+  function publicar() {
+    const compl = S.periodos.filter(mesCompleto).slice(-3);
+    const ents = compl.map((p) => S.movs.filter((m) => m.periodo === p && !m.neutra && m.valor > 0).reduce((s, m) => s + m.valor, 0));
+    P.conta = { rendaMedia: ents.length ? I.media(ents) : null, n: ents.length };
+    document.dispatchEvent(new CustomEvent('conta:dados'));
+  }
+
   function renderKpis() {
-    const doMes = filtrar(doPeriodo(S.sel));
-    const t = soma(doMes);
-    const liq = Math.round((t.ent - t.sai) * 100) / 100;
-    const qtd = doMes.length;
+    const corte = corteDe(), refs = referencias();
+    const t = somaP(S.sel, corte);
+    const rs = refs.map((p) => somaP(p, corte));
+    const sal = (x) => round2(x.ent - x.sai);
+    const liq = sal(t);
+    const qtd = filtrar(doPeriodo(S.sel)).filter(ateCorte(corte)).length;
+    const seta = (v, o) => setaHTML(v, { corte, ...o });
+
+    const cob = t.sai > 0 ? t.ent / t.sai : null;
+    const vCob = cob == null ? null : I.variacaoPontos(cob, rs.filter((x) => x.sai > 0).map((x) => x.ent / x.sai));
+    const poup = t.ent > 0 ? (t.ent - t.sai) / t.ent : null;
+
+    const vols = I.volatilidades(completosAte().map((p) => somaP(p).sai));
+    const vol = vols.length ? vols[vols.length - 1] : null;
+    const vVol = vol ? setaHTML(I.variacaoPontos(vol.pct, vols.slice(-4, -1).filter(Boolean).map((x) => x.pct)), { pol: 'gasto', modo: 'pp' }) : '';
+    const tipVol = vol ? ` data-tip="${esc(`<strong>Volatilidade das saídas</strong><span>Média de quanto as saídas mudam de um mês completo para o outro (em módulo), nas últimas 3 variações. Base atual: ${vol.n} ${vol.n === 1 ? 'variação' : 'variações'}${vol.n < 3 ? ' (poucos dados)' : ''}.</span>`)}"` : '';
+    const tipCob = ` data-tip="${esc('<strong>Entradas ÷ saídas</strong><span>Acima de 100%, as entradas cobrem as saídas do período.</span>')}"`;
+
     $('#cKpis').innerHTML = `
-      <div class="kpi largo"><div class="num ${liq > 0 ? 'ent' : liq < 0 ? 'sai' : ''}">${valorHTML(liq)}</div><div class="leg">Saldo do período · ${qtd} ${qtd === 1 ? 'movimentação' : 'movimentações'}</div></div>
-      <div class="kpi"><div class="num peq ent">${moeda(t.ent)}</div><div class="leg">Entradas</div></div>
-      <div class="kpi"><div class="num peq sai">${moeda(t.sai)}</div><div class="leg">Saídas</div></div>`;
+      <div class="kpi largo"><div class="num ${liq > 0 ? 'ent' : liq < 0 ? 'sai' : ''}">${valorHTML(liq)}</div>
+        <div class="leg">Saldo do período · ${qtd} ${qtd === 1 ? 'movimentação' : 'movimentações'} ${seta(I.variacao(liq, rs.map(sal)), { pol: 'ganho', modo: 'abs' })}</div></div>
+      <div class="kpi"><div class="num peq ent">${moeda(t.ent)}</div><div class="leg">Entradas ${seta(I.variacao(t.ent, rs.map((x) => x.ent)), { pol: 'ganho' })}</div></div>
+      <div class="kpi"><div class="num peq sai">${moeda(t.sai)}</div><div class="leg">Saídas ${seta(I.variacao(t.sai, rs.map((x) => x.sai)), { pol: 'gasto' })}</div></div>
+      <div class="kpi"><div class="num peq">${cob == null ? '—' : fmtPct(cob)}</div><div class="leg"><span${tipCob}>Entradas ÷ saídas</span> ${cob == null ? '' : seta(vCob, { pol: 'ganho', modo: 'pp' })}</div>
+        ${poup == null ? '' : `<div class="leg">${poup >= 0 ? `poupança de ${fmtPct(poup)} da renda` : `gasto ${fmtPct(-poup)} acima da renda`}</div>`}</div>
+      <div class="kpi"><div class="num peq">${vol ? fmtPct(vol.pct) : '—'}</div><div class="leg"><span${tipVol}>Volatilidade${vol ? ` ${I.classeVolatilidade(vol.pct)}` : ''}</span> ${vVol}</div></div>`;
+  }
+
+  // Leituras que cruzam variáveis: projeção do fechamento, peso dos cartões, o que mais mudou e a tendência do saldo.
+  function renderLeituras() {
+    const bloco = $('#cBlocoLeituras'), el = $('#cLeituras');
+    const corte = corteDe(), refs = referencias();
+    const lista = filtrar(doPeriodo(S.sel)).filter(ateCorte(corte));
+    const t = soma(lista);
+    const itens = [];
+
+    if (corte && refs.length) {   // mês em andamento: acumulado + o que costuma acontecer depois de hoje
+      const restos = refs.map((p) => { const cheio = somaP(p), parc = somaP(p, corte); return { ent: cheio.ent - parc.ent, sai: cheio.sai - parc.sai }; });
+      const pe = I.projecaoMes(t.ent, restos.map((r) => r.ent)), ps = I.projecaoMes(t.sai, restos.map((r) => r.sai));
+      if (pe && ps) {
+        const saldo = round2(pe.previsto - ps.previsto);
+        const dp = pe.desvio != null && ps.desvio != null ? Math.hypot(pe.desvio, ps.desvio) : null;
+        const faixa = dp != null ? `faixa de ${brl(saldo - dp)} a ${brl(saldo + dp)} (±1 desvio padrão)` : `sem faixa: só ${pe.n} ${pe.n === 1 ? 'mês' : 'meses'} de histórico (a faixa precisa de 3)`;
+        itens.push(leit('Fechamento projetado do mês', `<span class="${saldo >= 0 ? 't-bom' : 't-ruim'}">${brl(saldo)}</span>`,
+          `Entradas ≈ ${moedaTxt(pe.previsto)} e saídas ≈ ${moedaTxt(ps.previsto)}: o que já ocorreu mais o que costuma acontecer depois do dia ${corte} nos ${pe.n} ${pe.n === 1 ? 'mês anterior' : 'meses anteriores'}; ${faixa}.`));
+      }
+    }
+
+    const pagas = lista.filter((m) => m.fatura && !m.neutra);
+    if (pagas.length) {
+      const f = pagas.reduce((s, m) => s - m.valor, 0);
+      itens.push(leit('Peso dos cartões', `${t.sai > 0 ? fmtPct(f / t.sai) : '—'}<small> das saídas</small>`,
+        `${moedaTxt(f)} em ${pagas.length} ${pagas.length === 1 ? 'fatura paga' : 'faturas pagas'}${t.ent > 0 ? `, ${fmtPct(f / t.ent)} das entradas` : ''}.`));
+    }
+
+    if (refs.length) {   // o que explica a variação das saídas frente à média
+      const cat = (m) => (m.fatura ? 'Faturas de cartão' : m.rotulo || 'Sem rótulo');
+      const porCat = (p) => {
+        const o = {};
+        for (const m of filtrar(doPeriodo(p)).filter(ateCorte(corte))) { if (m.neutra || m.valor >= 0) continue; const k = cat(m); o[k] = (o[k] || 0) - m.valor; }
+        return o;
+      };
+      const c = I.contribuicoes(porCat(S.sel), refs.map(porCat));
+      const fmtD = (x) => `${esc(x.chave)} <span class="${x.delta > 0 ? 't-ruim' : 't-bom'}">${x.delta > 0 ? '+' : '−'}${moedaTxt(Math.abs(x.delta))}</span>`;
+      const sobe = c.find((x) => x.delta > 0), desce = c.find((x) => x.delta < 0);
+      const sufixo = corte ? ` (até o dia ${corte})` : '';
+      if (sobe) itens.push(leit('Saída que mais subiu frente à média', fmtD(sobe), `média de ${moedaTxt(sobe.ref)} nos meses anteriores${sufixo}; agora ${moedaTxt(sobe.atual)}.`));
+      if (desce) itens.push(leit('Saída que mais caiu frente à média', fmtD(desce), `média de ${moedaTxt(desce.ref)} nos meses anteriores${sufixo}; agora ${moedaTxt(desce.atual)}.`));
+    }
+
+    const tr = I.tendencia(completosAte().map((p) => { const x = somaP(p); return x.ent - x.sai; }));
+    if (tr) {
+      itens.push(leit('Tendência do saldo mensal', `<span class="${tr.inclinacao >= 0 ? 't-bom' : 't-ruim'}">${tr.inclinacao >= 0 ? '+' : '−'}${moedaTxt(Math.abs(tr.inclinacao))}</span><small> por mês</small>`,
+        `nos últimos ${tr.n} meses completos (ajuste R² ${tr.r2.toLocaleString('pt-BR', { maximumFractionDigits: 2 })}); mantida a tendência, o próximo saldo mensal fica perto de ${brl(tr.proximo)}.`));
+    }
+
+    bloco.hidden = !itens.length;
+    el.innerHTML = itens.join('') + (itens.length ? '<p class="nota-barras">As setas comparam com a média dos 3 meses completos anteriores. No mês em andamento, comparam o acumulado até o mesmo dia.</p>' : '');
   }
 
   /* ── Barras horizontais por rótulo (saídas, ou entradas se o filtro for "Entradas") ── */
@@ -345,13 +454,17 @@
   }
 
   /* ───────────── Ações na lista ───────────── */
+  // Neutra liga/desliga à mão; o que o servidor neutralizou sozinho (transferência entre contas suas) pode ser mandado contar.
   async function alternarNeutra(m) {
-    const ligar = !S.neutras.has(m.id);
-    if (ligar) S.neutras.add(m.id); else S.neutras.delete(m.id);
+    const ligar = !m.neutra;
+    const antesN = new Set(S.neutras), antesC = new Set(S.contadas);
+    if (ligar) { S.neutras.add(m.id); S.contadas.delete(m.id); } else { S.neutras.delete(m.id); S.contadas.add(m.id); }
+    preparar(); publicar();
     render();
     try { await API.post('/api/conta/neutra', { id: m.id, neutra: ligar }); }
     catch (e) {
-      if (ligar) S.neutras.delete(m.id); else S.neutras.add(m.id);
+      S.neutras = antesN; S.contadas = antesC;
+      preparar(); publicar();
       render();
       toast(msgFalhaSalvar(e, 'Não foi possível salvar. O servidor está no ar?'));
     }
@@ -377,9 +490,8 @@
     document.querySelectorAll('#cFiltros [data-tipo]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
     render();
   });
-  $('#cBusca').addEventListener('input', (e) => { S.busca = e.target.value; renderLista(); renderKpis(); renderRotulos(); });
+  $('#cBusca').addEventListener('input', (e) => { S.busca = e.target.value; renderLista(); renderKpis(); renderLeituras(); renderRotulos(); });
   $('#cConta').addEventListener('change', (e) => { S.conta = e.target.value; render(); });
-  $('#cFat').addEventListener('change', (e) => { S.contarFaturas = e.target.checked; render(); });
 
   /* ───────────── Sincronização com o Open Finance ───────────── */
   const dlg = $('#cSync');
@@ -448,4 +560,5 @@
   });
 
   if (/^#conta/.test(location.hash)) mostrar('conta');   // link direto para a tela da conta
+  else P.carregarConta();                                  // em segundo plano, para o "peso na renda" dos cartões
 })();

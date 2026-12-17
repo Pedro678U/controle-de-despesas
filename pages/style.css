@@ -374,7 +374,6 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .busca { flex: 1 1 140px; max-width: 240px; }
 .filtros .pop-input { height: 32px; }
 .filtros select.pop-input { width: auto; max-width: 220px; }
-.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
 
 .dia { display: flex; justify-content: space-between; align-items: baseline; padding: 16px 10px 5px; font-size: 12px; font-weight: 500; color: var(--muted); }
 .dia-liq { font-variant-numeric: tabular-nums; }
@@ -392,10 +391,10 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .vazio-conta .vazio + .vazio { padding-top: 0; }
 .vazio-conta .btn { margin-left: 10px; }
 
-.kpis.conta { grid-template-columns: 1fr 1fr; row-gap: 22px; }
-.kpis.conta .kpi, .kpis.conta .kpi + .kpi { padding-left: 0; border-left: 0; }
-.kpis.conta .kpi.largo { grid-column: 1 / -1; }
-.kpis.conta .kpi:nth-child(3) { padding-left: 24px; border-left: 1px solid var(--line); }
+.kpis.grade { grid-template-columns: 1fr 1fr; row-gap: 22px; }
+.kpis.grade .kpi, .kpis.grade .kpi + .kpi { padding-left: 0; border-left: 0; }
+.kpis.grade .kpi.largo { grid-column: 1 / -1; }
+.kpis.grade .kpi:nth-child(n+3):nth-child(odd) { padding-left: 24px; border-left: 1px solid var(--line); }
 .num.peq { font-size: 21px; }
 
 .ponto-leg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 4px 0 0; vertical-align: 0; }
@@ -434,6 +433,27 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
   .busca { max-width: none; flex-basis: 100%; }
   .conta-linha .rest { display: none; }
   .conta-linha { grid-template-columns: minmax(0, 1fr) var(--col-valor) var(--col-inst); }
-  .kpis.conta { gap: 18px 0; }
-  .kpis.conta .kpi:nth-child(3) { padding-left: 16px; }
+  .kpis.grade { gap: 18px 0; }
+  .kpis.grade .kpi:nth-child(n+3):nth-child(odd) { padding-left: 16px; }
 }
+
+/* ───────── Setas de variação e leituras (estatística/previsão) ───────── */
+.leg { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.leg.faixa { margin-top: 2px; }
+.leg.faixa strong { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+.var { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.var svg { width: 13px; height: 13px; stroke-width: 2.2; }
+.var.bom { color: var(--entrada); }
+.var.ruim { color: var(--saida); }
+.var.neutro { color: var(--muted); }
+.t-bom { color: var(--entrada); font-weight: 500; }
+.t-ruim { color: var(--saida); font-weight: 500; }
+
+.leituras { display: grid; }
+.leit { display: grid; gap: 2px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.leit:first-child { padding-top: 0; }
+.leit-t { font-size: 12.5px; color: var(--muted); }
+.leit-v { font-size: 17px; font-weight: 600; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+.leit-v small { font-size: 12.5px; font-weight: 400; color: var(--muted); letter-spacing: 0; }
+.leit-d { font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.leituras .nota-barras { margin-top: 10px; }

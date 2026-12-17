@@ -32,6 +32,9 @@
     enviar: svgI('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>'),
     fechar: svgI('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
     check: svgI('<path d="M20 6 9 17l-5-5"/>'),
+    cima: svgI('<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>'),
+    desce: svgI('<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>'),
+    igual: svgI('<path d="M5 12h14"/>'),
   };
 
   const LOGOS = { nubank: 'logos/nubank.svg', bradesco: 'logos/bradesco.svg', itau: 'logos/itau.svg' };
@@ -130,6 +133,7 @@
       aplicar(d);
       renderTudo();
       if (forcar) toast('Planilha atualizada');
+      if (!state.contaPedida && window.Painel && window.Painel.carregarConta) { state.contaPedida = true; window.Painel.carregarConta(); }   // renda média, para o "peso na renda"
     } catch (e) {
       if (e.codigo === 'nao_autorizado') {
         const tinha = Boolean(Token.ler());
@@ -259,6 +263,7 @@
   const SEM_ROTULO = '#dde1e6';
   function corDe(key) {
     if (key == null) return SEM_ROTULO;
+    if (key === '__var') return '#e4e8ed';   // gasto variável estimado: cor fixa, fora da paleta dos rótulos
     let idx = state.cores[key];
     if (idx == null) {
       const usados = new Set(Object.values(state.cores));
@@ -270,7 +275,7 @@
     }
     return PALETA[idx % PALETA.length];
   }
-  const ordemCor = (key) => (key == null ? 999 : (corDe(key), state.cores[key]));
+  const ordemCor = (key) => (key == null ? 999 : key === '__var' ? 998 : (corDe(key), state.cores[key]));
 
   // Soma por rótulo (os sem rótulo ficam juntos)
   function somarPorRotulo(lancs) {
@@ -307,6 +312,7 @@
     renderTopo();
     renderLista();
     renderKpis();
+    renderLeituras();
     renderFaturas();
     renderPizza();
     renderRotulos();
@@ -327,7 +333,7 @@
     $('#btnAtual').hidden = !state.sel || state.sel === state.padrao;
     const aviso = $('#aviso');
     aviso.hidden = !state.sel || !ehProjetado(state.sel);
-    aviso.textContent = 'Previsão com base nas parcelas restantes e nos lançamentos marcados como recorrentes.';
+    aviso.textContent = 'Previsão: parcelas restantes e lançamentos recorrentes, mais o gasto variável médio dos 3 últimos meses. A faixa aplica a volatilidade das faturas.';
   }
 
   function linhaHTML(l, detalhe) {
@@ -379,14 +385,111 @@
     el.innerHTML = entradas.map((e) => (e.tipo === 'grupo' ? grupoHTML(e) : linhaHTML(e.l, false))).join('');
   }
 
-  function renderKpis() {
-    const total = state.lancs.reduce((s, l) => s + l.valor, 0);
-    const qtd = state.lancs.length;
-    $('#kpis').innerHTML = `
-      <div class="kpi"><div class="num">${moeda(total)}</div><div class="leg">${ehProjetado(state.sel) ? 'Total previsto' : 'Total do período'}</div></div>
-      <div class="kpi"><div class="num">${qtd}</div><div class="leg">${qtd === 1 ? 'lançamento' : 'lançamentos'}</div></div>`;
+  /* ───────────── Indicadores: estatística e previsão ───────────── */
+  // Regra única: a referência de qualquer seta é a MÉDIA DOS ATÉ 3 MESES ANTERIORES (real), para um mês isolado
+  // fora da curva não ser lido como tendência.
+  const I = window.Indicadores;
+  const fmtPct = (x) => { const a = Math.abs(x) * 100; return `${a.toLocaleString('pt-BR', { maximumFractionDigits: a < 10 ? 1 : 0 })}%`; };
+  const fmtNum = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+
+  // Setinha de variação. pol: 'gasto' (subir é ruim), 'ganho' (subir é bom) ou 'neutro'. modo: 'pct' | 'abs' (R$) | 'pp' (pontos percentuais).
+  function setaHTML(v, { pol = 'neutro', modo = 'pct', fmt = moedaTxt, corte = null } = {}) {
+    if (!v) return '';
+    const val = modo === 'pct' ? v.pct : modo === 'pp' ? v.pp : v.delta;
+    if (val == null || !Number.isFinite(val)) return '';
+    const mudou = modo === 'pct' ? Math.abs(val) >= 0.01 : Math.abs(val) >= 0.5;
+    const sobe = val > 0;
+    const cls = !mudou || pol === 'neutro' ? 'neutro' : (sobe === (pol === 'ganho') ? 'bom' : 'ruim');
+    const ico = !mudou ? ICONE.igual : sobe ? ICONE.cima : ICONE.desce;
+    const txt = !mudou ? 'estável' : modo === 'pct' ? fmtPct(val) : modo === 'pp' ? `${fmtNum(Math.abs(val))} p.p.` : moedaTxt(Math.abs(val));
+    const refTxt = modo === 'pp' ? `${fmtNum(v.ref * 100)}%` : fmt(v.ref);
+    const quando = v.n === 1 ? 'mês anterior' : `${v.n} meses anteriores`;
+    const tip = `<strong>Média ${v.n === 1 ? 'do' : 'dos'} ${quando}${corte ? ` até o dia ${corte}` : ''}</strong><span>${refTxt}</span>`;
+    return `<span class="var ${cls}" data-tip="${esc(tip)}">${ico}${txt}<span class="sr"> ${!mudou ? 'em linha com' : sobe ? 'acima da' : 'abaixo da'} média dos meses anteriores</span></span>`;
   }
 
+  const ordenados = () => [...state.reais].sort();
+  const refsDe = (id) => ordenados().filter((p) => p < id).slice(-3);
+  const linhasDe = (id) => state.linhas.filter((l) => l.periodo === id);
+  const totalReal = (id) => linhasDe(id).reduce((s, l) => s + l.valor, 0);
+  const ehFixo = (l) => l.restantes != null || state.recorrentes.has(l.chaveRec);   // parcela ou recorrente: já estava decidido
+  const fixoReal = (id) => linhasDe(id).filter(ehFixo).reduce((s, l) => s + l.valor, 0);
+  const serieAte = (id) => ordenados().filter((p) => p <= id).map(totalReal);       // totais em ordem cronológica
+  const variaveisRef = (id) => refsDe(id).map((p) => totalReal(p) - fixoReal(p));   // gasto variável dos meses de referência
+  const somaPor = (id, chave) => { const m = {}; for (const l of linhasDe(id)) { const k = chave(l); m[k] = (m[k] || 0) + l.valor; } return m; };
+  const somaLancs = () => state.lancs.reduce((s, l) => s + l.valor, 0);
+
+  function renderKpis() {
+    const id = state.sel, proj = ehProjetado(id);
+    const comprometido = somaLancs();
+    const qtd = state.lancs.length;
+    const refs = refsDe(id);
+    const serie = serieAte(id);
+    const vol = I.volatilidade(serie);
+    const est = proj ? I.estimativaCartoes(comprometido, variaveisRef(id), vol) : null;
+    const principal = est ? est.estimativa : comprometido;
+    const rotulo = !proj ? 'Total do período' : est ? 'Estimativa do período' : 'Total previsto';
+    const sTotal = setaHTML(I.variacao(principal, refs.map(totalReal)), { pol: 'gasto' });
+    const sQtd = proj ? '' : setaHTML(I.variacao(qtd, refs.map((p) => linhasDe(p).length)), { fmt: fmtNum });
+    const vols = I.volatilidades(serie);
+    const sVol = proj || !vol ? '' : setaHTML(I.variacaoPontos(vol.pct, vols.slice(-4, -1).filter(Boolean).map((x) => x.pct)), { pol: 'gasto', modo: 'pp' });
+    const tipVol = vol ? ` data-tip="${esc(`<strong>Volatilidade dos gastos</strong><span>Média de quanto o total muda de um mês para o outro (em módulo), nas últimas 3 variações. Base atual: ${vol.n} ${vol.n === 1 ? 'variação' : 'variações'}${vol.n < 3 ? ' (poucos dados)' : ''}.</span>`)}"` : '';
+    $('#kpis').innerHTML = `
+      <div class="kpi largo"><div class="num">${moeda(principal)}</div><div class="leg">${rotulo} ${sTotal}</div>
+        ${est && est.vol > 0 ? `<div class="leg faixa">Faixa provável <strong>${moedaTxt(est.baixo)} a ${moedaTxt(est.alto)}</strong></div>` : ''}</div>
+      <div class="kpi"><div class="num peq">${qtd}</div><div class="leg">${qtd === 1 ? 'lançamento' : 'lançamentos'} ${sQtd}</div></div>
+      <div class="kpi"><div class="num peq">${vol ? fmtPct(vol.pct) : '—'}</div><div class="leg"><span${tipVol}>Volatilidade${vol ? ` ${I.classeVolatilidade(vol.pct)}` : ''}</span> ${sVol}</div></div>`;
+  }
+
+  const leit = (titulo, valor, detalhe) => `<div class="leit"><div class="leit-t">${esc(titulo)}</div><div class="leit-v">${valor}</div><div class="leit-d">${detalhe}</div></div>`;
+
+  // Leituras que cruzam variáveis: o que um número isolado não mostra.
+  function renderLeituras() {
+    const bloco = $('#blocoLeituras'), el = $('#leituras');
+    const id = state.sel;
+    if (!id) { bloco.hidden = true; return; }
+    const proj = ehProjetado(id);
+    const comprometido = somaLancs();
+    const serie = serieAte(id);
+    const est = proj ? I.estimativaCartoes(comprometido, variaveisRef(id), I.volatilidade(serie)) : null;
+    const total = est ? est.estimativa : comprometido;
+    const itens = [];
+
+    if (est) {
+      itens.push(leit('Já comprometido', fmtPct(est.pctComprometido), `${moedaTxt(comprometido)} em parcelas e recorrentes. O restante é o gasto variável médio de ${moedaTxt(est.variavel)} (base: ${est.n} ${est.n === 1 ? 'mês' : 'meses'}).`));
+    } else if (comprometido > 0) {
+      const fixo = fixoReal(id);
+      itens.push(leit('Parcelado e recorrente', fmtPct(fixo / comprometido), `${moedaTxt(fixo)} em parcelas e recorrentes, ${moedaTxt(comprometido - fixo)} de gasto variável. Quanto maior a fatia fixa, menos espaço para cortar.`));
+    }
+
+    const conta = window.Painel.conta || {};
+    if (conta.rendaMedia > 0 && total > 0) {
+      itens.push(leit('Peso na renda', fmtPct(total / conta.rendaMedia), `da renda média de ${moedaTxt(conta.rendaMedia)}: entradas na conta dos últimos ${conta.n} ${conta.n === 1 ? 'mês completo' : 'meses completos'}, sem transferências entre suas contas.`));
+    }
+
+    const tr = I.tendencia(serie);
+    if (tr) {
+      const sinal = tr.inclinacao >= 0 ? '+' : '−';
+      itens.push(leit('Tendência dos totais', `${sinal}${moedaTxt(Math.abs(tr.inclinacao))}<small> por mês</small>`,
+        `nos últimos ${tr.n} meses (ajuste R² ${tr.r2.toLocaleString('pt-BR', { maximumFractionDigits: 2 })}); mantida a tendência, o próximo total fica perto de ${moedaTxt(tr.proximo)}.`));
+    }
+
+    const refs = refsDe(id);
+    if (!proj && refs.length) {
+      const dims = [['instituição', (l) => l.instituicao || 'Sem instituição'], ['rótulo', (l) => rotuloDe(l) || 'Sem rótulo']]
+        .map(([nome, chave]) => [nome, I.contribuicoes(somaPor(id, chave), refs.map((p) => somaPor(p, chave)))]);
+      const picos = (sinal) => dims.map(([nome, c]) => { const x = c.find((y) => Math.sign(y.delta) === sinal); return x && { nome, ...x }; })
+        .filter(Boolean).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+      const fmtD = (x) => `${esc(x.chave)} <span class="${x.delta > 0 ? 't-ruim' : 't-bom'}">${x.delta > 0 ? '+' : '−'}${moedaTxt(Math.abs(x.delta))}</span>`;
+      for (const [sinal, titulo] of [[1, 'O que mais subiu'], [-1, 'O que mais caiu']]) {
+        const p = picos(sinal);
+        if (p.length) itens.push(leit(`${titulo} frente à média`, fmtD(p[0]), `${p[0].nome}${p[1] ? ` · ${p[1].nome}: ${fmtD(p[1])}` : ''}`));
+      }
+    }
+
+    bloco.hidden = !itens.length;
+    el.innerHTML = itens.join('') + (itens.length ? '<p class="nota-barras">As setas comparam com a média dos 3 meses anteriores; um mês fora da curva não decide a leitura.</p>' : '');
+  }
 
   /* ── Faturas do período: pagamento identificado na conta bancária ── */
   const dataBR = (iso) => String(iso).slice(0, 10).split('-').reverse().join('/');
@@ -484,7 +587,12 @@
 
     const colunas = janela.map((id) => {
       const lancs = id === state.sel ? state.lancs : lancamentosDe(id);
-      const segs = somarPorRotulo(lancs).filter((s) => s.valor > 0).sort((a, b) => ordemCor(a.key) - ordemCor(b.key));
+      const base = somarPorRotulo(lancs);
+      if (ehProjetado(id)) {   // previsão = comprometido + gasto variável médio (a parte esmaecida e cinza)
+        const vr = variaveisRef(id), mv = vr.length ? I.media(vr) : 0;
+        if (mv > 0) base.push({ key: '__var', texto: 'Gasto variável (estimado)', valor: mv, qtd: 0 });
+      }
+      const segs = base.filter((s) => s.valor > 0).sort((a, b) => ordemCor(a.key) - ordemCor(b.key));
       return { id, segs, total: segs.reduce((s, x) => s + x.valor, 0), proj: ehProjetado(id) };
     });
 
@@ -524,7 +632,7 @@
         ${corpo}
         <line x1="0" x2="${W}" y1="${yBase + 0.5}" y2="${yBase + 0.5}" stroke="#dde1e6" stroke-width="1"/>
       </svg>
-      ${temProj ? '<p class="nota-barras">As barras esmaecidas são previsões.</p>' : ''}`;
+      ${temProj ? '<p class="nota-barras">As barras esmaecidas são previsões: parcelas, recorrentes e o gasto variável médio (em cinza).</p>' : ''}`;
   }
 
   /* ───────────── Seleção de período ───────────── */
@@ -1079,9 +1187,11 @@
   window.Painel = {
     $, esc, norm, nf, nfCompacto, moeda, moedaTxt, pct, nomePeriodo, periodoCurto, indiceMes, somaMeses,
     ICONE, svgI, logo, corDe, ordemCor, tipHTML, API, Token, toast, msgFalhaSalvar, state, abrirRotulo, fecharPop, fecharMenu,
-    dataBR, diaMes, hojeISO,
+    dataBR, diaMes, hojeISO, setaHTML, fmtPct, fmtNum, leit,
     recarregarCartoes: () => carregar(false),
   };
+
+  document.addEventListener('conta:dados', () => { if (state.sel) renderLeituras(); });   // chegou a renda média da conta
 
   renderTopo();
   carregar();

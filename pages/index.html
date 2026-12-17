@@ -44,10 +44,14 @@
     </main>
 
     <aside class="resumo" aria-label="Resumo do período">
-      <section class="kpis" id="kpis" aria-label="Indicadores"></section>
+      <section class="kpis grade" id="kpis" aria-label="Indicadores"></section>
       <section class="bloco" id="blocoFaturas" aria-labelledby="t-faturas" hidden>
         <h2 class="tit" id="t-faturas">Faturas do período</h2>
         <div id="faturas"></div>
+      </section>
+      <section class="bloco" id="blocoLeituras" aria-labelledby="t-leituras" hidden>
+        <h2 class="tit" id="t-leituras">Leituras do período</h2>
+        <div id="leituras" class="leituras"></div>
       </section>
       <section class="bloco" aria-labelledby="t-pizza">
         <h2 class="tit" id="t-pizza">Valor por instituição</h2>
@@ -100,7 +104,6 @@
         </div>
         <label class="busca"><span class="sr">Buscar movimentação</span><input id="cBusca" class="pop-input" type="search" placeholder="Buscar" autocomplete="off"></label>
         <select id="cConta" class="pop-input" aria-label="Conta" hidden></select>
-        <label class="chk" title="Os pagamentos de fatura já aparecem nos cartões; contá-los aqui duplicaria o gasto."><input id="cFat" type="checkbox"> Contar pagamentos de fatura nos totais</label>
       </div>
 
       <p class="aviso" id="cAviso" hidden></p>
@@ -108,7 +111,11 @@
     </main>
 
     <aside class="resumo" aria-label="Resumo do período">
-      <section class="kpis conta" id="cKpis" aria-label="Indicadores"></section>
+      <section class="kpis grade" id="cKpis" aria-label="Indicadores"></section>
+      <section class="bloco" id="cBlocoLeituras" aria-labelledby="t-c-leituras" hidden>
+        <h2 class="tit" id="t-c-leituras">Leituras do período</h2>
+        <div id="cLeituras" class="leituras"></div>
+      </section>
       <section class="bloco" aria-labelledby="t-c-rotulos">
         <h2 class="tit" id="t-c-rotulos">Saídas por rótulo</h2>
         <div id="cRotulos"></div>
@@ -173,6 +180,7 @@
 
   <div id="tip" class="tip" role="tooltip" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="indicadores.js"></script>
   <script src="app.js"></script>
   <script src="conta.js"></script>
 </body>
