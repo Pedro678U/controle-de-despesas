@@ -242,24 +242,25 @@ def converter(motor, transacoes, bill_id, previsao=None):
         if isinstance(n, int) and isinstance(total, int) and 1 <= n <= total:
             parcela = (n, total)  # o dado estruturado vale mais que o texto
         l = motor.Lancamento(motor.limpar_nome(base) or "Sem descrição", centavos(t["amount"]), parcela)
-        (pagamentos if t.get("operationType") in ("PAGAMENTO", "PAGAMENTO_FATURA") else lancs).append(l)
+        (pagamentos if t.get("operationType") == "PAGAMENTO_FATURA" else lancs).append(l)
     return lancs, pagamentos
 
 
 def converter_fatura(motor, transacoes, fatura):
-    """Primeiro pelo `billId`. Antes do vencimento ele costuma não existir: aí usa a previsão da Pluggy
-    (mês do vencimento; o mês anterior só vale se a soma bater exatamente com o total)."""
+    """Primeiro pelo `billId`. Antes do vencimento ele costuma não existir: aí usa a previsão da Pluggy.
+    A previsão pode ser o mês do fechamento (Bradesco) ou o do vencimento: fica a soma mais próxima do total."""
     lancs, pagamentos = converter(motor, transacoes, fatura.get("id"))
     if lancs:
         return lancs, pagamentos
     venc = data_iso(fatura["dueDate"])
     total = centavos(fatura["totalAmount"])
-    anterior = venc.replace(day=1) - timedelta(days=1)
-    tentativas = [converter(motor, transacoes, fatura.get("id"), f"{d:%Y-%m}") for d in (venc, anterior)]
-    for lancs, pagamentos in tentativas:
-        if sum(l.centavos for l in lancs) == total:
-            return lancs, pagamentos
-    return tentativas[0]
+    fechamento = venc - timedelta(days=10)
+    meses = dict.fromkeys(f"{d:%Y-%m}" for d in (fechamento, venc))
+    tentativas = [converter(motor, transacoes, fatura.get("id"), mes) for mes in meses]
+    com_compras = [t for t in tentativas if t[0]]
+    if not com_compras:
+        return tentativas[0]
+    return min(com_compras, key=lambda t: abs(motor.liquidar(t[0]).soma_bruta - total))
 
 
 def resumo(transacoes, fatura):
