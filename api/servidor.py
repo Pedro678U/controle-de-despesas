@@ -754,7 +754,8 @@ def _resultado_fatura(of, motor, banco, conta, fatura, transacoes):
         tem_vinculo = any((t.get("creditCardMetadata") or {}).get("billId") for t in transacoes)
         return {**base, "status": "sem_lancamentos", "mensagem": (
             "Nenhum lançamento encontrado para esta fatura." if tem_vinculo
-            else "As transações deste banco não trazem o vínculo com a fatura; use o PDF.")}
+            else "As transações deste banco não trazem o vínculo com a fatura; use o PDF.")
+            + " " + of.resumo(transacoes, fatura)}
     liq = motor.liquidar(lancs)
     total = of.centavos(fatura["totalAmount"])
     return {

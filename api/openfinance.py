@@ -262,6 +262,24 @@ def converter_fatura(motor, transacoes, fatura):
     return tentativas[0]
 
 
+def resumo(transacoes, fatura):
+    """Texto curto de diagnóstico: o que a Pluggy entregou (sem descrições nem dados pessoais)."""
+    grupos = {}
+    for t in transacoes:
+        meta = t.get("creditCardMetadata") or {}
+        if meta.get("billId") == fatura.get("id"):
+            chave = "desta fatura"
+        elif meta.get("billId"):
+            chave = "de outra fatura"
+        else:
+            chave = f"sem vínculo, previsão {meta.get('billForecastDate')}"
+        n, soma = grupos.get(chave, (0, 0))
+        grupos[chave] = (n + 1, soma + centavos(t.get("amount") or 0))
+    ultima = max((str(t.get("date"))[:10] for t in transacoes), default="nenhuma")
+    partes = [f"{k}: {n} (R$ {v / 100:.2f})" for k, (n, v) in sorted(grupos.items())]
+    return f"[diag v1] {len(transacoes)} transações; mais recente {ultima}; " + "; ".join(partes)
+
+
 def janela(fatura):
     """Intervalo de datas onde procurar as transações da fatura."""
     venc = data_iso(fatura["dueDate"])
