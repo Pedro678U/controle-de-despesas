@@ -29,7 +29,7 @@ except ImportError:  # sem a biblioteca o módulo ainda carrega; o servidor expl
 
 TIMEOUT = 25            # segundos por chamada
 VALIDADE_CHAVE = 100 * 60   # a chave da API vale ~2 h; renovamos antes (e de novo se vier 401/403)
-JANELA_DIAS = 75        # quantos dias antes do vencimento procurar as transações de uma fatura
+JANELA_DIAS = 400       # quantos dias antes do vencimento procurar as transações de uma fatura
 MAX_PAGINAS = 40        # trava de segurança (500 transações por página)
 
 
@@ -222,14 +222,19 @@ def centavos(valor):
     return int((Decimal(str(valor)) * 100).to_integral_value(ROUND_HALF_UP))
 
 
-def converter(motor, transacoes, bill_id):
+def converter(motor, transacoes, bill_id, previsao=None):
     """Transações de UMA fatura → ([Lancamento], [pagamentos]).
-    Só entram as que têm o `billId` desta fatura. O sinal já é o do seu parser: compra positiva, estorno negativo.
+    Entram as que têm o `billId` desta fatura ou, com `previsao` (AAAA-MM), as ainda sem `billId` previstas para ela. O sinal já é o do seu parser: compra positiva, estorno negativo.
     Pagamentos da fatura (operationType) ficam à parte e nunca são gravados."""
     lancs, pagamentos = [], []
     for t in transacoes:
         meta = t.get("creditCardMetadata") or {}
-        if meta.get("billId") != bill_id or t.get("amount") is None:
+        vinculo = meta.get("billId")
+        if previsao:
+            da_fatura = vinculo == bill_id or (not vinculo and meta.get("billForecastDate") == previsao)
+        else:
+            da_fatura = vinculo == bill_id
+        if not da_fatura or t.get("amount") is None:
             continue
         descricao = (t.get("description") or t.get("descriptionRaw") or "").strip()
         base, parcela = motor.separa_parcela(descricao)
@@ -239,6 +244,22 @@ def converter(motor, transacoes, bill_id):
         l = motor.Lancamento(motor.limpar_nome(base) or "Sem descrição", centavos(t["amount"]), parcela)
         (pagamentos if t.get("operationType") in ("PAGAMENTO", "PAGAMENTO_FATURA") else lancs).append(l)
     return lancs, pagamentos
+
+
+def converter_fatura(motor, transacoes, fatura):
+    """Primeiro pelo `billId`. Antes do vencimento ele costuma não existir: aí usa a previsão da Pluggy
+    (mês do vencimento; o mês anterior só vale se a soma bater exatamente com o total)."""
+    lancs, pagamentos = converter(motor, transacoes, fatura.get("id"))
+    if lancs:
+        return lancs, pagamentos
+    venc = data_iso(fatura["dueDate"])
+    total = centavos(fatura["totalAmount"])
+    anterior = venc.replace(day=1) - timedelta(days=1)
+    tentativas = [converter(motor, transacoes, fatura.get("id"), f"{d:%Y-%m}") for d in (venc, anterior)]
+    for lancs, pagamentos in tentativas:
+        if sum(l.centavos for l in lancs) == total:
+            return lancs, pagamentos
+    return tentativas[0]
 
 
 def janela(fatura):

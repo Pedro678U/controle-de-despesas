@@ -749,7 +749,7 @@ def _resultado_fatura(of, motor, banco, conta, fatura, transacoes):
     venc = of.data_iso(fatura["dueDate"])
     base = {"banco": banco, "titulo": f"{banco} · fatura com vencimento {venc:%d/%m/%Y} · Open Finance",
             "cartao": conta.get("name"), "leitura": "open_finance"}
-    lancs, pagamentos = of.converter(motor, transacoes, fatura.get("id"))
+    lancs, pagamentos = of.converter_fatura(motor, transacoes, fatura)
     if not lancs:
         tem_vinculo = any((t.get("creditCardMetadata") or {}).get("billId") for t in transacoes)
         return {**base, "status": "sem_lancamentos", "mensagem": (
